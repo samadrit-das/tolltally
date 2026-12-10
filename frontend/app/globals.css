@@ -1,0 +1,141 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+@import 'shadcn/tailwind.css';
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, monospace;
+
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --color-foreground: var(--foreground);
+  --color-background: var(--background);
+
+  --color-soft-blue: var(--soft-blue);
+  --color-soft-blue-foreground: var(--soft-blue-foreground);
+  --color-soft-mint: var(--soft-mint);
+  --color-soft-mint-foreground: var(--soft-mint-foreground);
+  --color-soft-lavender: var(--soft-lavender);
+  --color-soft-lavender-foreground: var(--soft-lavender-foreground);
+  --color-soft-peach: var(--soft-peach);
+  --color-soft-peach-foreground: var(--soft-peach-foreground);
+  --color-soft-yellow: var(--soft-yellow);
+  --color-soft-yellow-foreground: var(--soft-yellow-foreground);
+  --color-soft-pink: var(--soft-pink);
+  --color-soft-pink-foreground: var(--soft-pink-foreground);
+
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+/* Palette: one primary blue, neutral surfaces, and soft status tints. */
+:root {
+  color-scheme: light;
+  --background: #f7f9fc;
+  --foreground: #243247;
+  --card: #ffffff;
+  --card-foreground: #243247;
+  --popover: #ffffff;
+  --popover-foreground: #243247;
+  --primary: #7299e8;
+  --primary-foreground: #243247;
+  --secondary: #eef3fa;
+  --secondary-foreground: #243247;
+  --muted: #eef3fa;
+  --muted-foreground: #69788c;
+  --accent: #eef3fa;
+  --accent-foreground: #243247;
+  --destructive: #c2364f;
+  --border: #e3e9f2;
+  --input: #d5deea;
+  --ring: #7299e8;
+  --chart-1: #7299e8;
+  --chart-2: #5fb88e;
+  --chart-3: #9b84e6;
+  --chart-4: #ef9d62;
+  --chart-5: #d9b34e;
+  --radius: 0.75rem;
+  --sidebar: #eef3fa;
+  --sidebar-foreground: #243247;
+  --sidebar-primary: #7299e8;
+  --sidebar-primary-foreground: #243247;
+  --sidebar-accent: #e1e9f6;
+  --sidebar-accent-foreground: #243247;
+  --sidebar-border: #e3e9f2;
+  --sidebar-ring: #7299e8;
+
+  --soft-blue: #e6eefc;
+  --soft-blue-foreground: #2d56a8;
+  --soft-mint: #ddf5e9;
+  --soft-mint-foreground: #1f6b45;
+  --soft-lavender: #eee8ff;
+  --soft-lavender-foreground: #5b45b0;
+  --soft-peach: #fdebdd;
+  --soft-peach-foreground: #8a4410;
+  --soft-yellow: #fff5d6;
+  --soft-yellow-foreground: #6e5000;
+  --soft-pink: #ffe7ec;
+  --soft-pink-foreground: #9c2339;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground antialiased;
+  }
+}
+
+@layer components {
+  .surface-card {
+    box-shadow:
+      0 1px 2px rgb(36 50 71 / 0.04),
+      0 8px 24px -12px rgb(36 50 71 / 0.1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

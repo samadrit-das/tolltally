@@ -1,0 +1,46 @@
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Rust
+target/
+**/target/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.envrc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Next.js / Node.js
+node_modules/
+.next/
+out/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local datasets (do not push large/private files)
+data/
+*.parquet
+*.csv
+*.jsonl
+
+# Generated outputs
+results/
+*.log
+*.tmp
+
+# OS and IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

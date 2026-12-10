@@ -1,0 +1,92 @@
+'use client';
+
+import { useEffect, useRef } from 'react';
+import type { Map as LeafletMap } from 'leaflet';
+import type { GpsGap, GpsPoint, TollTransaction } from '@/types';
+
+interface TripRouteMapProps {
+  route: GpsPoint[];
+  gaps: GpsGap[];
+  tolls: TollTransaction[];
+}
+
+export function TripRouteMap({ route, gaps, tolls }: TripRouteMapProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let map: LeafletMap | undefined;
+    let cancelled = false;
+
+    async function render() {
+      const L = await import('leaflet');
+      if (cancelled || !containerRef.current || route.length === 0) return;
+
+      map = L.map(containerRef.current, { scrollWheelZoom: false });
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '&copy; OpenStreetMap contributors',
+      }).addTo(map);
+
+      const bounds = L.latLngBounds([]);
+      // Split the trace at GPS gaps so the dashed gap segments are drawn, not interpolated as solid road.
+      let segment: [number, number][] = [];
+      const flush = (dashed: boolean) => {
+        if (segment.length > 1) {
+          L.polyline(segment, { color: '#4f78c8', weight: 4, opacity: 0.85, dashArray: dashed ? '2 8' : undefined }).addTo(map!);
+        }
+        segment = [];
+      };
+
+      for (const point of route) {
+        if (point.afterGap) {
+          flush(false);
+          const last = gaps.find((gap) => gap.endTime === point.timestamp);
+          if (last) {
+            L.polyline(
+              [
+                [last.from.lat, last.from.lng],
+                [last.to.lat, last.to.lng],
+              ],
+              { color: '#c2364f', weight: 3, dashArray: '6 6' },
+            ).addTo(map!);
+          }
+        }
+        segment.push([point.lat, point.lng]);
+        bounds.extend([point.lat, point.lng]);
+      }
+      flush(false);
+
+      const first = route[0];
+      const last = route[route.length - 1];
+      L.circleMarker([first.lat, first.lng], { radius: 7, color: '#1f6b45', fillColor: '#5fb88e', fillOpacity: 1 })
+        .bindTooltip('Start')
+        .addTo(map);
+      L.circleMarker([last.lat, last.lng], { radius: 7, color: '#243247', fillColor: '#243247', fillOpacity: 1 })
+        .bindTooltip('End')
+        .addTo(map);
+
+      for (const toll of tolls) {
+        L.circleMarker([toll.lat, toll.lng], { radius: 6, color: '#8a4410', fillColor: '#ef9d62', fillOpacity: 1 })
+          .bindTooltip(`${toll.facilityName} · $${toll.calculatedToll.toFixed(2)}`)
+          .addTo(map);
+        bounds.extend([toll.lat, toll.lng]);
+      }
+
+      map.fitBounds(bounds, { padding: [28, 28] });
+    }
+
+    void render();
+    return () => {
+      cancelled = true;
+      map?.remove();
+    };
+  }, [route, gaps, tolls]);
+
+  return (
+    <div
+      ref={containerRef}
+      role="img"
+      aria-label="Trip route map. Dashed red segments mark GPS gaps and orange markers show toll plazas."
+      className="h-80 w-full overflow-hidden rounded-lg border border-border"
+    />
+  );
+}

@@ -1,0 +1,75 @@
+name: tolltally
+
+services:
+  mongodb:
+    image: mongo:7
+    container_name: tolltally-mongodb
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval 'db.adminCommand({ ping: 1 }).ok' | grep -q 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - tolltally-net
+
+  backend:
+    profiles: ["app"]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.rust
+    container_name: tolltally-backend
+    environment:
+      MONGODB_URI: mongodb://mongodb:27017
+      MONGODB_DATABASE: tolltally
+      PORT: "8080"
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - tolltally-net
+
+  processor:
+    profiles: ["tools"]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.python
+    environment:
+      MONGODB_URI: mongodb://mongodb:27017
+      MONGODB_DATABASE: tolltally
+    volumes:
+      - ./data:/app/data:ro
+      - ./results:/app/results
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - tolltally-net
+    command: ["python", "-c", "print('Python processor ready. Use docker compose run --rm processor python processors/YOUR_SCRIPT.py')"]
+
+  frontend:
+    profiles: ["frontend"]
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: tolltally-frontend
+    environment:
+      NEXT_PUBLIC_DATA_MODE: mock
+      NEXT_PUBLIC_API_BASE_URL: http://localhost:8080/api
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks:
+      - tolltally-net
+
+volumes:
+  mongo_data:
+
+networks:
+  tolltally-net:
+    driver: bridge
