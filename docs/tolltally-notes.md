@@ -48,11 +48,11 @@ TollTally dashboard (summary, trips, transactions, units)
 
 ## Other screens observed
 
-| Screen | Main use |
-|---|---|
-| Units | Aggregates toll costs by vehicle; useful for finding high-cost units. |
-| Vehicle Settings | Vehicle IDs, configurations, axle categories, plates/VINs where supplied, status, and related settings. |
-| Upload Status / data imports | Shows import/processing state where available. |
+| Screen                       | Main use                                                                                                |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Units                        | Aggregates toll costs by vehicle; useful for finding high-cost units.                                   |
+| Vehicle Settings             | Vehicle IDs, configurations, axle categories, plates/VINs where supplied, status, and related settings. |
+| Upload Status / data imports | Shows import/processing state where available.                                                          |
 
 ## Confusing, missing, slow, or potentially improved
 
@@ -69,21 +69,3 @@ These are **observations and proposals**, not verified product bugs or performan
 - Actual page speed or performance: **not measured**.
 - Whether the current product already implements every proposed improvement: **not verified**.
 - Numerical alignment against the real TollTally system: **pending matched vehicle/day comparison**.
-
-## Day 1 first API comparison
-
-**Status:** Pending actual GPS dataset and API run.
-
-| Item | Value |
-|---|---|
-| Vehicle ID | TODO |
-| UTC date | TODO |
-| GPS records submitted | TODO |
-| TollGuru total | TODO |
-| TollGuru toll count | TODO |
-| TollTally total for same vehicle/day | TODO |
-| Difference and possible explanation | TODO |
-
-## Scope decision
-
-For this challenge we will focus on GPS import, trip splitting, TollGuru calls, data storage, a consistent dashboard and a few evidence-based customer improvements. Toll auditing against actual provider invoices belongs to a separate workflow and is **not part of the supplied GPS-only dataset**.
