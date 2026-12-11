@@ -1,0 +1,670 @@
+use axum::{
+    extract::{Path, Query, State},
+    http::header,
+    response::{IntoResponse, Response},
+    Json,
+};
+use futures::TryStreamExt;
+use mongodb::{
+    bson::{doc, Bson, Document},
+    Database,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::api::{self, Error};
+
+#[derive(Default, Deserialize)]
+pub struct Filters {
+    #[serde(alias = "vehicle_id", alias = "vehicleId")]
+    pub vehicle: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub status: Option<String>,
+    pub page: Option<u32>,
+    #[serde(alias = "pageSize")]
+    pub limit: Option<u32>,
+    pub sort: Option<String>,
+}
+
+impl Filters {
+    fn matches(&self) -> Result<Document, Error> {
+        let mut filter = Document::new();
+        if let Some(vehicle) = &self.vehicle {
+            if vehicle.is_empty() || vehicle.len() > 128 {
+                return Err(api::bad("Invalid vehicle ID"));
+            }
+            filter.insert("vehicle_id", vehicle);
+        }
+        let from = self.from.as_deref().map(api::day).transpose()?;
+        let to = self.to.as_deref().map(api::day).transpose()?;
+        if from.zip(to).is_some_and(|(from, to)| from > to) {
+            return Err(api::bad("from must be on or before to"));
+        }
+        let mut range = Document::new();
+        if let Some(day) = from {
+            range.insert("$gte", day.to_string());
+        }
+        if let Some(day) = to {
+            range.insert("$lte", day.to_string());
+        }
+        if !range.is_empty() {
+            filter.insert("date", range);
+        }
+        Ok(filter)
+    }
+
+    fn pagination(&self) -> Result<(i64, i64, i32), Error> {
+        let (page, limit) = (self.page.unwrap_or(1), self.limit.unwrap_or(50));
+        if page == 0 || !(1..=200).contains(&limit) {
+            return Err(api::bad(
+                "page starts at 1 and limit must be between 1 and 200",
+            ));
+        }
+        let sort = match self.sort.as_deref() {
+            None | Some("desc") => -1,
+            Some("asc") => 1,
+            _ => return Err(api::bad("sort must be asc or desc")),
+        };
+        Ok((i64::from(page), i64::from(limit), sort))
+    }
+}
+
+fn plain(value: Bson) -> Value {
+    match value {
+        Bson::DateTime(date) => api::timestamp(&Bson::DateTime(date)).map_or(Value::Null, |date| {
+            json!(date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        }),
+        Bson::ObjectId(id) => json!(id.to_hex()),
+        Bson::Array(values) => Value::Array(values.into_iter().map(plain).collect()),
+        Bson::Document(document) => Value::Object(
+            document
+                .into_iter()
+                .map(|(key, value)| (key, plain(value)))
+                .collect(),
+        ),
+        value => serde_json::to_value(value).unwrap_or(Value::Null),
+    }
+}
+
+fn rows(document: &Document, key: &str) -> Value {
+    plain(Bson::Array(
+        document.get_array(key).cloned().unwrap_or_default(),
+    ))
+}
+
+async fn aggregate(
+    db: &Database,
+    collection: &str,
+    pipeline: Vec<Document>,
+) -> Result<Vec<Document>, Error> {
+    db.collection::<Document>(collection)
+        .aggregate(pipeline)
+        .await
+        .map_err(api::internal)?
+        .try_collect()
+        .await
+        .map_err(api::internal)
+}
+
+fn as_date(input: Bson) -> Document {
+    doc! {"$convert": {"input": input, "to": "date", "onError": null, "onNull": null}}
+}
+
+fn trip_dates() -> Document {
+    let start = as_date(Bson::String("$start".into()));
+    let end = as_date(Bson::String("$end".into()));
+    doc! {"$set": {
+        "start_time": {"$ifNull": ["$start_time", start.clone()]},
+        "end_time": {"$ifNull": ["$end_time", end]},
+        "date": {"$ifNull": ["$date", {"$dateToString": {"format": "%Y-%m-%d", "date": start, "timezone": "UTC"}}]},
+    }}
+}
+
+fn trip_list_projection() -> Document {
+    doc! {"$project": {"_id": 0, "gps_csv": 0, "source_hash": 0, "request_hash": 0, "route": 0}}
+}
+
+pub fn canonical_tolls() -> [Document; 3] {
+    [
+        doc! {"$lookup": {
+            "from": "trips", "localField": "trip_id", "foreignField": "trip_id",
+            "let": {"hash": "$request_hash"},
+            "pipeline": [
+                {"$match": {"status": "completed", "request_hash": {"$type": "string"},
+                    "$expr": {"$eq": ["$request_hash", "$$hash"]}}},
+                {"$project": {"_id": 1}},
+            ],
+            "as": "_trip"
+        }},
+        doc! {"$match": {"_trip.0": {"$exists": true}}},
+        doc! {"$project": {"_id": 0, "_trip": 0, "request_hash": 0}},
+    ]
+}
+
+fn costs_by(keys: &[&str]) -> Vec<Document> {
+    let group: Document = keys
+        .iter()
+        .map(|key| (key.to_string(), format!("${key}").into()))
+        .collect();
+    let mut output: Document = keys
+        .iter()
+        .map(|key| (key.to_string(), format!("$_id.{key}").into()))
+        .collect();
+    output.extend(doc! {"_id": 0, "cost": 1});
+    let sorting: Document = keys
+        .iter()
+        .map(|key| (key.to_string(), Bson::Int32(1)))
+        .collect();
+    vec![
+        doc! {"$match": {"status": "completed"}},
+        doc! {"$unwind": "$cost_by_currency"},
+        doc! {"$set": {"currency": "$cost_by_currency.currency"}},
+        doc! {"$group": {"_id": group, "cost": {"$sum": "$cost_by_currency.cost"}}},
+        doc! {"$project": output},
+        doc! {"$sort": sorting},
+    ]
+}
+
+fn cost(breakdown: &Value) -> (Value, Value) {
+    if breakdown.as_array().is_some_and(|rows| rows.len() == 1) {
+        (
+            breakdown[0]["cost"].clone(),
+            breakdown[0]["currency"].clone(),
+        )
+    } else if breakdown.as_array().is_some_and(Vec::is_empty) {
+        (json!(0.0), Value::Null)
+    } else {
+        (Value::Null, Value::Null)
+    }
+}
+
+async fn page(
+    db: &Database,
+    collection: &str,
+    mut pipeline: Vec<Document>,
+    filters: &Filters,
+    time: &str,
+    id: &str,
+    projection: Document,
+) -> Result<Json<Value>, Error> {
+    let (page, limit, direction) = filters.pagination()?;
+    pipeline.push(doc! {"$facet": {
+        "items": [{"$sort": {time: direction, id: direction}},
+            {"$skip": (page - 1) * limit}, {"$limit": limit}, projection],
+        "count": [{"$count": "total"}]
+    }});
+    let mut result = aggregate(db, collection, pipeline)
+        .await?
+        .pop()
+        .unwrap_or_default();
+    let items = rows(&result, "items");
+    let counts = rows(&result, "count");
+    result.clear();
+    Ok(Json(json!({"items": items, "page": page, "limit": limit,
+        "total": counts[0]["total"].as_u64().unwrap_or_default()})))
+}
+
+async fn trip_list(db: Database, filters: Filters) -> Result<Json<Value>, Error> {
+    let mut filter = filters.matches()?;
+    filter.insert(
+        "status",
+        match filters.status.as_deref() {
+            None => Bson::Document(doc! {"$ne": "superseded"}),
+            Some(value @ ("completed" | "detected" | "failed")) => Bson::String(value.into()),
+            Some(_) => return Err(api::bad("Unknown trip status")),
+        },
+    );
+    let prefilter = filter.get("vehicle_id").map(|id| doc! {"vehicle_id": id});
+    let mut pipeline: Vec<_> = prefilter
+        .into_iter()
+        .map(|filter| doc! {"$match": filter})
+        .collect();
+    pipeline.extend([trip_dates(), doc! {"$match": filter}]);
+    page(
+        &db,
+        "trips",
+        pipeline,
+        &filters,
+        "start_time",
+        "trip_id",
+        trip_list_projection(),
+    )
+    .await
+}
+
+pub async fn trips(
+    State(db): State<Database>,
+    Query(filters): Query<Filters>,
+) -> Result<Json<Value>, Error> {
+    trip_list(db, filters).await
+}
+
+pub async fn vehicle_trips(
+    State(db): State<Database>,
+    Path(id): Path<String>,
+    Query(mut filters): Query<Filters>,
+) -> Result<Json<Value>, Error> {
+    filters.vehicle = Some(id);
+    trip_list(db, filters).await
+}
+
+pub async fn tolls(
+    State(db): State<Database>,
+    Query(filters): Query<Filters>,
+) -> Result<Json<Value>, Error> {
+    let mut pipeline = vec![doc! {"$match": filters.matches()?}];
+    pipeline.extend(canonical_tolls());
+    page(
+        &db,
+        "tolls",
+        pipeline,
+        &filters,
+        "timestamp",
+        "toll_id",
+        doc! {"$project": {"_id": 0}},
+    )
+    .await
+}
+
+pub async fn toll(
+    State(db): State<Database>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Error> {
+    let mut pipeline = vec![doc! {"$match": {"toll_id": id}}];
+    pipeline.extend(canonical_tolls());
+    aggregate(&db, "tolls", pipeline)
+        .await?
+        .pop()
+        .map(|event| Json(plain(event.into())))
+        .ok_or_else(|| api::not_found("Toll does not exist"))
+}
+
+pub async fn trip(
+    State(db): State<Database>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Error> {
+    let mut trip = aggregate(
+        &db,
+        "trips",
+        vec![
+            doc! {"$match": {"trip_id": &id, "status": {"$ne": "superseded"}}},
+            trip_dates(),
+            doc! {"$project": {"_id": 0, "source_hash": 0}},
+        ],
+    )
+    .await?
+    .pop()
+    .ok_or_else(|| api::not_found("Trip does not exist"))?;
+    let tolls = if let Some(Bson::String(hash)) = trip.remove("request_hash") {
+        aggregate(
+            &db,
+            "tolls",
+            vec![
+                doc! {"$match": {"trip_id": &id, "request_hash": hash}},
+                doc! {"$sort": {"event_number": 1}},
+                doc! {"$project": {"_id": 0, "request_hash": 0}},
+            ],
+        )
+        .await?
+    } else {
+        vec![]
+    };
+    let coordinates = trip
+        .remove("gps_csv")
+        .and_then(|csv| crate::trip_tolls::coordinates(csv.as_str()?).ok())
+        .unwrap_or_default();
+    let mut result = plain(trip.into());
+    result["tolls"] = plain(Bson::Array(tolls.into_iter().map(Bson::Document).collect()));
+    result["start_coordinates"] = json!(coordinates.first());
+    result["end_coordinates"] = json!(coordinates.last());
+    result["route_geometry"] = if coordinates.is_empty() {
+        Value::Null
+    } else {
+        json!({"type": "LineString", "coordinates": coordinates})
+    };
+    Ok(Json(result))
+}
+
+pub async fn summary(
+    State(db): State<Database>,
+    Query(filters): Query<Filters>,
+) -> Result<Json<Value>, Error> {
+    let filter = filters.matches()?;
+    let date_or_vehicle_filter = !filter.is_empty();
+    let rollup = aggregate(&db, "trips", vec![
+        doc! {"$match": {"status": {"$ne": "superseded"}}},
+        trip_dates(),
+        doc! {"$match": filter.clone()},
+        doc! {"$facet": {
+            "counts": [
+                {"$group": {"_id": "$vehicle_id", "trips": {"$sum": 1}, "tolls": {"$sum": {
+                    "$cond": [{"$eq": ["$status", "completed"]}, "$toll_count", 0]}}}},
+                {"$group": {"_id": null, "trips": {"$sum": "$trips"}, "tolls": {"$sum": "$tolls"},
+                    "vehicles": {"$sum": 1}}},
+            ],
+            "totals_by_currency": costs_by(&["currency"]),
+            "cost_by_vehicle": costs_by(&["vehicle_id", "currency"]),
+            "daily_cost_trend": costs_by(&["date", "currency"]),
+            "recent_trips": [{"$sort": {"start_time": -1, "trip_id": -1}}, {"$limit": 10}, trip_list_projection()],
+        }}
+    ]).await?.pop().unwrap_or_default();
+    let counts = rows(&rollup, "counts");
+    let breakdown = rows(&rollup, "totals_by_currency");
+    let (cost, currency) = cost(&breakdown);
+    let mut recent_tolls = vec![doc! {"$match": filter}];
+    recent_tolls.extend(canonical_tolls());
+    recent_tolls.extend([
+        doc! {"$sort": {"timestamp": -1, "toll_id": -1}},
+        doc! {"$limit": 10},
+    ]);
+    let recent_tolls: Vec<_> = aggregate(&db, "tolls", recent_tolls)
+        .await?
+        .into_iter()
+        .map(|row| plain(row.into()))
+        .collect();
+    let total_vehicles = if date_or_vehicle_filter {
+        counts[0]["vehicles"].as_u64().unwrap_or_default()
+    } else {
+        db.collection::<Document>("vehicles")
+            .count_documents(doc! {})
+            .await
+            .map_err(api::internal)?
+    };
+    Ok(Json(json!({
+        "total_toll_cost": cost, "currency": currency, "totals_by_currency": breakdown,
+        "total_trips": counts[0]["trips"].as_u64().unwrap_or_default(),
+        "total_tolls": counts[0]["tolls"].as_u64().unwrap_or_default(),
+        "total_vehicles": total_vehicles,
+        "cost_by_vehicle": rows(&rollup, "cost_by_vehicle"),
+        "daily_cost_trend": rows(&rollup, "daily_cost_trend"),
+        "recent_trips": rows(&rollup, "recent_trips"),
+        "recent_tolls": recent_tolls,
+    })))
+}
+
+async fn vehicle_rows(db: &Database, filters: Filters) -> Result<Vec<Value>, Error> {
+    let mut filter = filters.matches()?;
+    let vehicle = filter.remove("vehicle_id");
+    let range = filter
+        .remove("date")
+        .map(|date| doc! {"date": date})
+        .unwrap_or_default();
+    let gps_date = as_date(Bson::String("$timestamp".into()));
+    let documents = aggregate(db, "vehicles", vec![
+        doc! {"$match": vehicle.map(|id| doc! {"vehicle_id": id}).unwrap_or_default()},
+        doc! {"$sort": {"vehicle_id": 1}},
+        doc! {"$lookup": {
+            "from": "gps_points", "localField": "vehicle_id", "foreignField": "vehicle_id",
+            "pipeline": [{"$group": {"_id": null, "last": {"$max": {"$ifNull": ["$timestamp_utc", gps_date]}}}}],
+            "as": "_gps",
+        }},
+        doc! {"$lookup": {
+            "from": "trips", "localField": "vehicle_id", "foreignField": "vehicle_id",
+            "pipeline": [
+                {"$match": {"status": {"$ne": "superseded"}}}, trip_dates(), {"$match": range},
+                {"$facet": {"counts": [
+                    {"$group": {"_id": null, "trip_count": {"$sum": 1}, "toll_count": {"$sum": {
+                        "$cond": [{"$eq": ["$status", "completed"]}, "$toll_count", 0]}}}},
+                ], "totals_by_currency": costs_by(&["currency"]), "latest_class": [
+                    {"$match": {"vehicle_class": {"$type": "string"}}},
+                    {"$sort": {"start_time": -1, "trip_id": -1}}, {"$limit": 1},
+                    {"$project": {"_id": 0, "vehicle_class": 1}},
+                ]}}
+            ],
+            "as": "_stats",
+        }},
+        doc! {"$project": {"_id": 0}},
+    ]).await?;
+    Ok(documents
+        .into_iter()
+        .map(|document| {
+            let mut vehicle = plain(document.into());
+            let stats = vehicle["_stats"][0].clone();
+            let vehicle_type = ["vehicle_type", "type", "vehicle_class", "class"]
+                .iter()
+                .find_map(|field| vehicle[*field].as_str())
+                .map(str::to_owned);
+            let axles = ["axle_count", "axles", "number_of_axles"]
+                .iter()
+                .find_map(|field| {
+                    let value = &vehicle[*field];
+                    value
+                        .as_u64()
+                        .or_else(|| value.as_str()?.parse().ok())
+                        .filter(|count| *count > 0)
+                })
+                .or_else(|| {
+                    let kind = vehicle_type.as_ref()?.trim().to_ascii_lowercase();
+                    let separator = kind.find(|character: char| !character.is_ascii_digit())?;
+                    let (count, suffix) = kind.split_at(separator);
+                    suffix
+                        .trim_start_matches([' ', '-', '_'])
+                        .starts_with("axle")
+                        .then(|| count.parse().ok())
+                        .flatten()
+                });
+            vehicle["vehicle_type"] = json!(vehicle_type);
+            vehicle["axle_count"] = json!(axles);
+            if vehicle["vehicle_class"].is_null() {
+                vehicle["vehicle_class"] = stats["latest_class"][0]["vehicle_class"].clone();
+            }
+            let breakdown = stats["totals_by_currency"].clone();
+            let breakdown = if breakdown.is_array() {
+                breakdown
+            } else {
+                json!([])
+            };
+            let (cost, currency) = cost(&breakdown);
+            vehicle["latest_gps_timestamp"] = vehicle["_gps"][0]["last"].clone();
+            vehicle["trip_count"] = json!(stats["counts"][0]["trip_count"]
+                .as_u64()
+                .unwrap_or_default());
+            vehicle["toll_count"] = json!(stats["counts"][0]["toll_count"]
+                .as_u64()
+                .unwrap_or_default());
+            vehicle["total_toll_cost"] = cost;
+            vehicle["currency"] = currency;
+            vehicle["totals_by_currency"] = breakdown;
+            let object = vehicle.as_object_mut().expect("MongoDB document");
+            object.remove("_stats");
+            object.remove("_gps");
+            vehicle
+        })
+        .collect())
+}
+
+pub async fn vehicles(
+    State(db): State<Database>,
+    Query(filters): Query<Filters>,
+) -> Result<Json<Value>, Error> {
+    Ok(Json(json!(vehicle_rows(&db, filters).await?)))
+}
+
+pub async fn vehicle(
+    State(db): State<Database>,
+    Path(id): Path<String>,
+    Query(mut filters): Query<Filters>,
+) -> Result<Json<Value>, Error> {
+    filters.vehicle = Some(id);
+    vehicle_rows(&db, filters)
+        .await?
+        .pop()
+        .map(Json)
+        .ok_or_else(|| api::not_found("Vehicle does not exist"))
+}
+
+pub async fn reports(
+    State(db): State<Database>,
+    Query(filters): Query<Filters>,
+) -> Result<Json<Value>, Error> {
+    page(
+        &db,
+        "import_reports",
+        vec![],
+        &filters,
+        "created_at",
+        "_id",
+        doc! {"$project": {"_id": 0}},
+    )
+    .await
+}
+
+pub async fn status(State(db): State<Database>) -> Result<Json<Value>, Error> {
+    let result = aggregate(&db, "trips", vec![
+        doc! {"$match": {"status": {"$ne": "superseded"}}},
+        doc! {"$group": {"_id": "$status", "count": {"$sum": 1}, "last": {"$max": "$updated_at"}}},
+    ]).await?;
+    let counts = |status| {
+        result
+            .iter()
+            .find(|row| row.get_str("_id").ok() == Some(status))
+            .and_then(|row| api::number(row.get("count")))
+            .unwrap_or_default() as u64
+    };
+    let last = result
+        .iter()
+        .filter_map(|row| row.get_datetime("last").ok())
+        .max()
+        .copied();
+    let vehicles_processed = db
+        .collection::<Document>("trips")
+        .distinct("vehicle_id", doc! {"status": {"$ne": "superseded"}})
+        .await
+        .map_err(api::internal)?
+        .len();
+    let detected: u64 = result
+        .iter()
+        .filter_map(|row| api::number(row.get("count")))
+        .map(|n| n as u64)
+        .sum();
+    Ok(Json(json!({
+        "vehicles_processed": vehicles_processed,
+        "trips_detected": detected,
+        "completed_trips": counts("completed"),
+        "pending_trips": counts("detected"),
+        "failed_trips": counts("failed"),
+        "last_processed_at": last.map(|date| plain(Bson::DateTime(date))),
+    })))
+}
+
+fn csv_response(
+    file: &str,
+    columns: &[(&str, &str)],
+    documents: Vec<Document>,
+) -> Result<Response, Error> {
+    let mut writer = csv::Writer::from_writer(Vec::new());
+    writer
+        .write_record(columns.iter().map(|(header, _)| *header))
+        .map_err(api::internal)?;
+    for row in documents {
+        writer
+            .write_record(columns.iter().map(|(_, field)| {
+                match row.get(field).cloned().map(plain).unwrap_or_default() {
+                    Value::String(text) => text,
+                    Value::Null => String::new(),
+                    other => other.to_string(),
+                }
+            }))
+            .map_err(api::internal)?;
+    }
+    let bytes = writer.into_inner().map_err(api::internal)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{file}\""),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+pub async fn export_trips(
+    State(db): State<Database>,
+    Query(filters): Query<Filters>,
+) -> Result<Response, Error> {
+    let documents = aggregate(
+        &db,
+        "trips",
+        vec![
+            doc! {"$match": {"status": "completed"}},
+            trip_dates(),
+            doc! {"$match": filters.matches()?},
+            doc! {"$sort": {"vehicle_id": 1, "start_time": 1, "trip_id": 1}},
+            trip_list_projection(),
+        ],
+    )
+    .await?;
+    csv_response(
+        "trips.csv",
+        &[
+            ("trip_id", "trip_id"),
+            ("vehicle_id", "vehicle_id"),
+            ("start_time", "start_time"),
+            ("end_time", "end_time"),
+            ("distance_km", "distance_km"),
+            ("toll_count", "toll_count"),
+            ("toll_cost", "toll_cost"),
+            ("currency", "currency"),
+        ],
+        documents,
+    )
+}
+
+pub async fn export_tolls(
+    State(db): State<Database>,
+    Query(filters): Query<Filters>,
+) -> Result<Response, Error> {
+    let mut pipeline = vec![doc! {"$match": filters.matches()?}];
+    pipeline.extend(canonical_tolls());
+    pipeline.push(doc! {"$sort": {"vehicle_id": 1, "trip_id": 1, "event_number": 1}});
+    csv_response(
+        "tolls.csv",
+        &[
+            ("vehicle_id", "vehicle_id"),
+            ("trip_id", "trip_id"),
+            ("toll_name", "toll_name"),
+            ("road", "road"),
+            ("toll_type", "toll_type"),
+            ("entry_name", "entry_name"),
+            ("exit_name", "exit_name"),
+            ("time", "timestamp"),
+            ("cost", "charge"),
+            ("currency", "currency"),
+        ],
+        aggregate(&db, "tolls", pipeline).await?,
+    )
+}
+
+pub async fn export_daily(
+    State(db): State<Database>,
+    Query(filters): Query<Filters>,
+) -> Result<Response, Error> {
+    let documents = aggregate(&db, "trips", vec![
+        doc! {"$match": {"status": "completed"}}, trip_dates(), doc! {"$match": filters.matches()?},
+        doc! {"$unwind": {"path": "$cost_by_currency", "preserveNullAndEmptyArrays": true}},
+        doc! {"$group": {
+            "_id": {"vehicle_id": "$vehicle_id", "date": "$date", "currency": "$cost_by_currency.currency"},
+            "trips": {"$sum": 1}, "toll_count": {"$sum": "$cost_by_currency.toll_count"},
+            "total_cost": {"$sum": "$cost_by_currency.cost"}
+        }},
+        doc! {"$project": {"_id": 0, "vehicle_id": "$_id.vehicle_id", "date": "$_id.date", "currency": "$_id.currency",
+            "trips": 1, "toll_count": 1, "total_cost": 1}},
+        doc! {"$sort": {"vehicle_id": 1, "date": 1, "currency": 1}},
+    ]).await?;
+    csv_response(
+        "daily_summary.csv",
+        &[
+            ("vehicle_id", "vehicle_id"),
+            ("date", "date"),
+            ("trips", "trips"),
+            ("toll_count", "toll_count"),
+            ("total_cost", "total_cost"),
+            ("currency", "currency"),
+        ],
+        documents,
+    )
+}

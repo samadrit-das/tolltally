@@ -104,6 +104,22 @@ def normalize_vehicle(record):
             if isinstance(value, str):
                 normalized[key] = re.sub(r"\s+", "", value)
 
+    fields = {key.lower(): value for key, value in normalized.items()}
+    vehicle_type = next((fields.get(key) for key in ("vehicle_type", "vehicle_class", "type", "class")
+                         if fields.get(key)), None)
+    if vehicle_type:
+        normalized["vehicle_type"] = vehicle_type
+    axle_count = next((fields[key] for key in ("axle_count", "number_of_axles", "axles")
+                       if fields.get(key)), None)
+    if axle_count is None and vehicle_type:
+        match = re.search(r"\b(\d+)\s*[-_]?\s*axles?", vehicle_type, re.IGNORECASE)
+        axle_count = match.group(1) if match else None
+    if axle_count is not None:
+        try:
+            normalized["axle_count"] = int(axle_count)
+        except ValueError:
+            normalized["axle_count"] = axle_count
+
     return normalized
 
 
@@ -124,6 +140,8 @@ def validate_vehicle(record, row_number):
 
     if not isinstance(vehicle_id, str) or not vehicle_id.strip():
         issues.append("vehicle_id is missing or empty")
+    if not record.get("vehicle_type"):
+        issues.append("vehicle_type is missing or empty")
 
     for key, value in record.items():
 

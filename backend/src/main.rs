@@ -1,22 +1,11 @@
-mod db_init;
-mod import_routes;
-mod toll_routes;
-use axum::{routing::post, Router};
-use std::env;
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
-
-    let db = db_init::connect_and_init().await.expect("MongoDB connection failed");
-    let app = Router::new()
-        .route("/api/import/vehicles", post(import_routes::import_vehicles))
-        .route("/api/import/gps", post(import_routes::import_gps))
-        .route(
-    "/api/tollguru/calculate",
-    axum::routing::post(toll_routes::calculate_tolls),
-)
-        .with_state(db);
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await.unwrap();
-    println!("Import API available on http://localhost:8080");
-    axum::serve(listener, app).await.unwrap();
+    let db = tolltally::db_init::connect_and_init().await?;
+    let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
+    let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await?;
+    println!("TollTally API listening on {}", listener.local_addr()?);
+    axum::serve(listener, tolltally::app(db)).await?;
+    Ok(())
 }

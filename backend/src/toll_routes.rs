@@ -1,9 +1,8 @@
-
+use crate::api::{self, number as read_number, timestamp as read_timestamp};
 use axum::{extract::State, http::StatusCode, Json};
-use chrono::{DateTime, NaiveDate, Utc};
 use futures::TryStreamExt;
 use mongodb::{
-    bson::{doc, Bson, Document},
+    bson::{doc, Document},
     Database,
 };
 use serde::{Deserialize, Serialize};
@@ -13,8 +12,8 @@ use std::collections::HashSet;
 
 #[derive(Deserialize)]
 pub struct CalculateRequest {
-    pub vehicles: String,       // "TRUCK_101,TRUCK_102" or "all"
-    pub date: Option<String>,   // YYYY-MM-DD, optional
+    pub vehicles: String,     // "TRUCK_101,TRUCK_102" or "all"
+    pub date: Option<String>, // YYYY-MM-DD, optional
     pub max_calls: Option<usize>,
 }
 
@@ -32,25 +31,6 @@ pub struct CalculateResponse {
     pub results: Vec<CalculateResult>,
 }
 
-// Converts a MongoDB timestamp into UTC.
-fn read_timestamp(value: &Bson) -> Option<DateTime<Utc>> {
-    match value {
-        Bson::DateTime(dt) => Some(DateTime::<Utc>::from(dt.to_system_time())),
-        Bson::String(s) => DateTime::parse_from_rfc3339(s)
-            .ok()
-            .map(|t| t.with_timezone(&Utc)),
-        _ => None,
-    }
-}
-
-fn read_number(value: Option<&Bson>) -> Option<f64> {
-    match value? {
-        Bson::Double(n) => Some(*n),
-        Bson::Int32(n) => Some(*n as f64),
-        Bson::Int64(n) => Some(*n as f64),
-        _ => None,
-    }
-}
 fn calculate_gps_distance(csv_text: &str) -> f64 {
     let mut total_km = 0.0;
     let mut previous: Option<(f64, f64)> = None;
@@ -62,10 +42,7 @@ fn calculate_gps_distance(csv_text: &str) -> f64 {
             continue;
         }
 
-        let (Ok(lat), Ok(lon)) = (
-            values[0].parse::<f64>(),
-            values[1].parse::<f64>(),
-        ) else {
+        let (Ok(lat), Ok(lon)) = (values[0].parse::<f64>(), values[1].parse::<f64>()) else {
             continue;
         };
 
@@ -76,9 +53,7 @@ fn calculate_gps_distance(csv_text: &str) -> f64 {
             let dlon = (lon - prev_lon).to_radians();
 
             let a = (dlat / 2.0).sin().powi(2)
-                + prev_lat.to_radians().cos()
-                    * lat.to_radians().cos()
-                    * (dlon / 2.0).sin().powi(2);
+                + prev_lat.to_radians().cos() * lat.to_radians().cos() * (dlon / 2.0).sin().powi(2);
 
             let c = 2.0 * a.sqrt().atan2((1.0 - a).max(0.0).sqrt());
 
@@ -107,10 +82,10 @@ async fn calculate_group(
         details: String::new(),
     };
 
-let hash = Sha256::digest(csv_text.as_bytes())
-    .iter()
-    .map(|byte| format!("{:02x}", byte))
-    .collect::<String>();
+    let hash = Sha256::digest(csv_text.as_bytes())
+        .iter()
+        .map(|byte| format!("{:02x}", byte))
+        .collect::<String>();
     let responses = db.collection::<Document>("api_responses");
 
     let cache_filter = doc! {
@@ -136,10 +111,7 @@ let hash = Sha256::digest(csv_text.as_bytes())
     // Use the vehicle configuration already imported into MongoDB.
     let vehicles = db.collection::<Document>("vehicles");
 
-    let vehicle = match vehicles
-        .find_one(doc! { "vehicle_id": vehicle_id })
-        .await
-    {
+    let vehicle = match vehicles.find_one(doc! { "vehicle_id": vehicle_id }).await {
         Ok(Some(vehicle)) => vehicle,
         _ => {
             result.details = "Vehicle configuration not found".to_string();
@@ -162,37 +134,38 @@ let hash = Sha256::digest(csv_text.as_bytes())
 
     let vehicle_config = json!({
         "type": vehicle_type
-    }).to_string();
+    })
+    .to_string();
 
     // Call the provided TollGuru GPS Tracks endpoint.
     let distance_km = calculate_gps_distance(csv_text);
 
-if distance_km < 1.0 {
-    result.status = "insufficient_movement".to_string();
+    if distance_km < 1.0 {
+        result.status = "insufficient_movement".to_string();
 
-    result.details = format!(
-        "GPS movement {:.3} km is below the minimum 1 km threshold",
-        distance_km
-    );
+        result.details = format!(
+            "GPS movement {:.3} km is below the minimum 1 km threshold",
+            distance_km
+        );
 
-    return (false, result);
-}
+        return (false, result);
+    }
     let response = client
         .post(api_url)
         .header("x-api-key", api_key)
         .header("Content-Type", "text/csv")
-         .query(&[
-        ("vehicle", vehicle_config.as_str()),
-        ("mapProvider", "osrm"),
-    ])
+        .query(&[
+            ("vehicle", vehicle_config.as_str()),
+            ("mapProvider", "osrm"),
+        ])
         .body(csv_text.to_string())
         .send()
         .await;
 
     let response = match response {
         Ok(r) => r,
-        Err(e) => {
-            result.details = format!("TollGuru request failed: {e}");
+        Err(_) => {
+            result.details = "TollGuru request did not complete".into();
             return (true, result);
         }
     };
@@ -211,7 +184,10 @@ if distance_km < 1.0 {
         result.details = format!(
             "TollGuru HTTP {}: {}",
             status,
-            body.chars().take(250).collect::<String>()
+            body.replace(api_key, "[redacted]")
+                .chars()
+                .take(250)
+                .collect::<String>()
         );
         return (true, result);
     }
@@ -222,14 +198,13 @@ if distance_km < 1.0 {
         return (true, result);
     }
 
-    let response_json: serde_json::Value =
-        match serde_json::from_str(&body) {
-            Ok(value) => value,
-            Err(e) => {
-                result.details = format!("Invalid response JSON: {e}");
-                return (true, result);
-            }
-        };
+    let response_json: serde_json::Value = match serde_json::from_str(&body) {
+        Ok(value) => value,
+        Err(e) => {
+            result.details = format!("Invalid response JSON: {e}");
+            return (true, result);
+        }
+    };
 
     let document = doc! {
         "vehicle_id": vehicle_id,
@@ -260,39 +235,41 @@ pub async fn calculate_tolls(
     State(db): State<Database>,
     Json(request): Json<CalculateRequest>,
 ) -> Result<Json<CalculateResponse>, (StatusCode, String)> {
-    let api_url = std::env::var("TOLLGURU_API_URL")
-        .map_err(|_| (
+    let api_url = std::env::var("TOLLGURU_API_URL").map_err(|_| {
+        (
             StatusCode::INTERNAL_SERVER_ERROR,
-            "TOLLGURU_API_URL not configured".to_string()
-        ))?;
+            "TOLLGURU_API_URL not configured".to_string(),
+        )
+    })?;
 
     let api_key = std::env::var("TOLLGURU_API_KEY")
-        .map_err(|_| (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "TOLLGURU_API_KEY not configured".to_string()
-        ))?;
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "TOLLGURU_API_KEY not configured".to_string(),
+            )
+        })?;
 
     let max_calls = request.max_calls.unwrap_or(1).min(1000);
 
     if max_calls == 0 {
         return Err((
             StatusCode::BAD_REQUEST,
-            "max_calls must be greater than zero".into()
+            "max_calls must be greater than zero".into(),
         ));
     }
 
     // Validate requested date.
     if let Some(ref date) = request.date {
-        NaiveDate::parse_from_str(date, "%Y-%m-%d")
-            .map_err(|_| (
-                StatusCode::BAD_REQUEST,
-                "date must be YYYY-MM-DD".to_string()
-            ))?;
+        api::day(date)?;
     }
 
     let all_vehicles = request.vehicles.trim().eq_ignore_ascii_case("all");
 
-    let ids: HashSet<String> = request.vehicles
+    let ids: HashSet<String> = request
+        .vehicles
         .split(',')
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty())
@@ -301,7 +278,7 @@ pub async fn calculate_tolls(
     if !all_vehicles && ids.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
-            "Provide vehicle IDs or 'all'".into()
+            "Provide vehicle IDs or 'all'".into(),
         ));
     }
 
@@ -318,22 +295,29 @@ pub async fn calculate_tolls(
     // Streaming cursor: don't load the entire fleet into RAM.
     let gps = db.collection::<Document>("gps_points");
 
+    let _processing = api::PROCESSING.try_lock().map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "An import, trip detection, or toll calculation is running".into(),
+        )
+    })?;
     let mut cursor = gps
-        .find(filter)
-        .sort(doc! { "vehicle_id": 1, "timestamp": 1 })
+        .aggregate([
+            doc! {"$match": filter},
+            doc! {"$set": {"_date": {"$ifNull": ["$timestamp_utc", {"$convert": {
+                "input": "$timestamp", "to": "date", "onError": null, "onNull": null
+            }}]}}},
+            doc! {"$sort": {"vehicle_id": 1, "_date": 1, "_id": 1}},
+        ])
+        .allow_disk_use(true)
         .await
-        .map_err(|e| (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            e.to_string()
-        ))?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(120))
         .build()
-        .map_err(|e| (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            e.to_string()
-        ))?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let mut results = Vec::new();
     let mut api_calls = 0;
@@ -343,10 +327,11 @@ pub async fn calculate_tolls(
     let mut csv_text = String::new();
     let mut point_count = 0;
 
-    while let Some(point) = cursor.try_next().await.map_err(|e| (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        e.to_string()
-    ))? {
+    while let Some(point) = cursor
+        .try_next()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
         let vehicle_id = match point.get_str("vehicle_id") {
             Ok(v) => v.to_string(),
             Err(_) => continue,
@@ -381,9 +366,7 @@ pub async fn calculate_tolls(
         };
 
         // When vehicle/day changes, send the previous group.
-        if !current_vehicle.is_empty()
-            && (current_vehicle != vehicle_id || current_day != day)
-        {
+        if !current_vehicle.is_empty() && (current_vehicle != vehicle_id || current_day != day) {
             if point_count >= 2 {
                 let (called, result) = calculate_group(
                     &db,
@@ -393,7 +376,8 @@ pub async fn calculate_tolls(
                     &current_vehicle,
                     &current_day,
                     &csv_text,
-                ).await;
+                )
+                .await;
 
                 if called {
                     api_calls += 1;
@@ -402,10 +386,7 @@ pub async fn calculate_tolls(
             }
 
             if api_calls >= max_calls {
-                return Ok(Json(CalculateResponse {
-                    api_calls,
-                    results
-                }));
+                return Ok(Json(CalculateResponse { api_calls, results }));
             }
 
             csv_text.clear();
@@ -438,7 +419,8 @@ pub async fn calculate_tolls(
             &current_vehicle,
             &current_day,
             &csv_text,
-        ).await;
+        )
+        .await;
 
         if called {
             api_calls += 1;
@@ -446,8 +428,5 @@ pub async fn calculate_tolls(
         results.push(result);
     }
 
-    Ok(Json(CalculateResponse {
-        api_calls,
-        results,
-    }))
+    Ok(Json(CalculateResponse { api_calls, results }))
 }

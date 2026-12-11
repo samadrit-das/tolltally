@@ -1,0 +1,598 @@
+openapi: 3.1.0
+info:
+  title: TollTally
+  version: 0.1.0
+  description: See api.md for response examples, aliases, and processing semantics.
+servers:
+  - url: http://localhost:8080
+paths:
+  /summary:
+    get:
+      summary: Overview
+      parameters:
+        - $ref: '#/components/parameters/vehicle'
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Overview' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /vehicles:
+    get:
+      summary: List vehicles
+      parameters:
+        - $ref: '#/components/parameters/vehicle'
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VehicleList' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /vehicles/{id}:
+    get:
+      summary: Get vehicle
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Vehicle' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /vehicles/{id}/trips:
+    get:
+      summary: List a vehicle's trips
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+        - $ref: '#/components/parameters/status'
+        - $ref: '#/components/parameters/page'
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/sort'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TripPage' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /trips:
+    get:
+      summary: List trips
+      parameters:
+        - $ref: '#/components/parameters/vehicle'
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+        - $ref: '#/components/parameters/status'
+        - $ref: '#/components/parameters/page'
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/sort'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TripPage' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /trips/{id}:
+    get:
+      summary: Get trip detail and route
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Trip' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /tolls:
+    get:
+      summary: List toll transactions
+      parameters:
+        - $ref: '#/components/parameters/vehicle'
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+        - $ref: '#/components/parameters/page'
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/sort'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TollPage' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /tolls/{id}:
+    get:
+      summary: Get a toll transaction
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Toll' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/import/reports:
+    get:
+      summary: List import reports
+      parameters:
+        - $ref: '#/components/parameters/page'
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/sort'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ImportPage' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/processing/status:
+    get:
+      summary: Get persisted processing counts
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Progress' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /exports/trips:
+    get:
+      summary: Download trips CSV
+      parameters:
+        - $ref: '#/components/parameters/vehicle'
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+      responses:
+        '200':
+          description: Success
+          content:
+            text/csv:
+              schema: { type: string }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /exports/tolls:
+    get:
+      summary: Download tolls CSV
+      parameters:
+        - $ref: '#/components/parameters/vehicle'
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+      responses:
+        '200':
+          description: Success
+          content:
+            text/csv:
+              schema: { type: string }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /exports/daily-summary:
+    get:
+      summary: Download daily summary CSV
+      parameters:
+        - $ref: '#/components/parameters/vehicle'
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+      responses:
+        '200':
+          description: Success
+          content:
+            text/csv:
+              schema: { type: string }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/import/vehicles:
+    post:
+      summary: Import server-side vehicle CSV
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ImportPath' }
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Import' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/import/gps:
+    post:
+      summary: Import server-side GPS Parquet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ImportPath' }
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Import' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/import/upload/vehicles:
+    post:
+      summary: Upload vehicle CSV
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: { $ref: '#/components/schemas/Upload' }
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Import' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/import/upload/gps:
+    post:
+      summary: Upload GPS Parquet
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: { $ref: '#/components/schemas/Upload' }
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Import' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/trips/detect:
+    post:
+      summary: Detect and save trips
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DetectRequest' }
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Detection' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/tolls/process:
+    post:
+      summary: Calculate per-trip tolls
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CalculateRequest' }
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Batch' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/tollguru/calculate:
+    post:
+      summary: Calculate legacy vehicle-day routes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CalculateRequest' }
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Batch' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/day3/analyze:
+    get:
+      summary: Compare Day 3 strategies
+      parameters:
+        - $ref: '#/components/parameters/requiredVehicle'
+        - $ref: '#/components/parameters/date'
+        - $ref: '#/components/parameters/retry'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Analysis' }
+        default:
+          description: Request error
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+components:
+  parameters:
+    vehicle: { name: vehicle, in: query, required: false, schema: { type: string } }
+    requiredVehicle: { name: vehicle, in: query, required: true, schema: { type: string } }
+    from: { name: from, in: query, required: false, schema: { type: string, format: date } }
+    to: { name: to, in: query, required: false, schema: { type: string, format: date } }
+    date: { name: date, in: query, required: false, schema: { type: string, format: date } }
+    status: { name: status, in: query, required: false, schema: { type: string, enum: [detected, completed, failed] } }
+    page: { name: page, in: query, required: false, schema: { type: integer, minimum: 1, default: 1 } }
+    limit: { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+    sort: { name: sort, in: query, required: false, schema: { type: string, enum: [asc, desc], default: desc } }
+    retry: { name: retry, in: query, required: false, schema: { type: boolean, default: false } }
+  schemas:
+    CurrencyTotal:
+      type: object
+      properties:
+        currency: { type: string }
+        cost: { type: number }
+        toll_count: { type: integer }
+    Overview:
+      type: object
+      properties:
+        total_toll_cost: { type: [number, 'null'] }
+        total_tolls: { type: integer }
+        total_trips: { type: integer }
+        total_vehicles: { type: integer }
+        currency: { type: [string, 'null'] }
+        totals_by_currency: { type: array, items: { $ref: '#/components/schemas/CurrencyTotal' } }
+        cost_by_vehicle: { type: array, items: { type: object } }
+        daily_cost_trend: { type: array, items: { type: object } }
+        recent_trips: { type: array, items: { $ref: '#/components/schemas/Trip' } }
+        recent_tolls: { type: array, items: { $ref: '#/components/schemas/Toll' } }
+    Trip:
+      type: object
+      properties:
+        trip_id: { type: string }
+        vehicle_id: { type: string }
+        trip_number: { type: integer }
+        start_time: { type: string, format: date-time }
+        end_time: { type: string, format: date-time }
+        date: { type: string }
+        duration_seconds: { type: number }
+        distance_km: { type: number }
+        status: { type: string }
+        vehicle_class: { type: string }
+        gps_point_count: { type: integer }
+        toll_count: { type: [integer, 'null'] }
+        toll_cost: { type: [number, 'null'] }
+        currency: { type: [string, 'null'] }
+        cost_by_currency: { type: array, items: { $ref: '#/components/schemas/CurrencyTotal' } }
+        route: { type: object }
+        route_geometry: { type: object }
+        start_coordinates: { type: [array, 'null'], items: { type: number } }
+        end_coordinates: { type: [array, 'null'], items: { type: number } }
+        gps_quality: { type: object }
+        tolls: { type: array, items: { $ref: '#/components/schemas/Toll' } }
+    Toll:
+      type: object
+      properties:
+        toll_id: { type: string }
+        trip_id: { type: string }
+        vehicle_id: { type: string }
+        toll_name: { type: [string, 'null'] }
+        road: { type: [string, 'null'] }
+        toll_type: { type: string }
+        timestamp: { type: [string, 'null'], format: date-time }
+        entry_name: { type: [string, 'null'] }
+        exit_name: { type: [string, 'null'] }
+        entry_time: { type: [string, 'null'], format: date-time }
+        exit_time: { type: [string, 'null'], format: date-time }
+        coordinates: { type: [array, 'null'], items: { type: number } }
+        entry_coordinates: { type: [array, 'null'], items: { type: number } }
+        exit_coordinates: { type: [array, 'null'], items: { type: number } }
+        charge: { type: number }
+        charge_basis: { type: string }
+        currency: { type: string }
+    Vehicle:
+      type: object
+      properties:
+        vehicle_id: { type: string }
+        vehicle_type: { type: string }
+        vehicle_class: { type: [string, 'null'] }
+        axle_count: { type: [integer, 'null'] }
+        trip_count: { type: integer }
+        toll_count: { type: integer }
+        total_toll_cost: { type: [number, 'null'] }
+        latest_gps_timestamp: { type: [string, 'null'], format: date-time }
+        currency: { type: [string, 'null'] }
+        totals_by_currency: { type: array, items: { $ref: '#/components/schemas/CurrencyTotal' } }
+    VehicleList: { type: array, items: { $ref: '#/components/schemas/Vehicle' } }
+    Import:
+      type: object
+      properties:
+        import_id: { type: string }
+        report_id: { type: string }
+        file: { type: string }
+        import_type: { type: string }
+        status: { type: string }
+        started_at: { type: string, format: date-time }
+        completed_at: { type: [string, 'null'], format: date-time }
+        total_records: { type: integer }
+        processed: { type: integer }
+        inserted: { type: integer }
+        updated: { type: integer }
+        already_present: { type: integer }
+        rejected: { type: integer }
+        duplicates: { type: integer }
+        write_errors: { type: integer }
+        batches: { type: integer }
+        preprocessing_report: { type: object }
+        error: { type: [string, 'null'] }
+    TripPage:
+      type: object
+      required: [items, page, limit, total]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Trip' } }
+        page: { type: integer }
+        limit: { type: integer }
+        total: { type: integer }
+    TollPage:
+      type: object
+      required: [items, page, limit, total]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Toll' } }
+        page: { type: integer }
+        limit: { type: integer }
+        total: { type: integer }
+    ImportPage:
+      type: object
+      required: [items, page, limit, total]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Import' } }
+        page: { type: integer }
+        limit: { type: integer }
+        total: { type: integer }
+    Progress:
+      type: object
+      properties:
+        vehicles_processed: { type: integer }
+        trips_detected: { type: integer }
+        completed_trips: { type: integer }
+        pending_trips: { type: integer }
+        failed_trips: { type: integer }
+        last_processed_at: { type: [string, 'null'], format: date-time }
+    Detection:
+      type: object
+      properties:
+        total_trips_detected: { type: integer }
+        total_trips_saved: { type: integer }
+        total_inserted: { type: integer }
+        total_updated: { type: integer }
+        total_skipped: { type: integer }
+        total_superseded: { type: integer }
+        vehicles: { type: array, items: { type: object } }
+    Analysis:
+      type: object
+      properties:
+        vehicle_id: { type: string }
+        date: { type: string }
+        detected_trips: { type: integer }
+        day2_source: { type: string }
+        cached: { type: boolean }
+        modes: { type: object }
+        daily_comparison: { type: object }
+        ticket_evidence: { type: object }
+    Batch:
+      type: object
+      properties:
+        api_calls: { type: integer }
+        results: { type: array, items: { type: object } }
+    ImportPath:
+      type: object
+      required: [file_path]
+      properties:
+        file_path: { type: string }
+        vehicle_id: { type: string }
+        batch_size: { type: integer }
+    Upload:
+      type: object
+      required: [file]
+      properties:
+        file: { type: string, format: binary }
+    DetectRequest:
+      type: object
+      required: [vehicles]
+      properties:
+        vehicles: { type: string }
+        date: { type: string, format: date }
+        min_trip_km: { type: number }
+        protected_intervals: { type: array, items: { type: object } }
+    CalculateRequest:
+      type: object
+      required: [vehicles]
+      properties:
+        vehicles: { type: string }
+        date: { type: string, format: date }
+        max_calls: { type: integer }
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: object, required: [code, message], properties: { code: { type: string }, message: { type: string }, details: {} } }

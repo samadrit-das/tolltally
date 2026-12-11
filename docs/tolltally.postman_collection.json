@@ -1,0 +1,330 @@
+{
+  "info": {
+    "name": "TollTally",
+    "description": "Backend endpoints. Set allowPaidCalls=true explicitly to send the provider routes. See docs/api.md.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8080"
+    },
+    {
+      "key": "vehicleId",
+      "value": "921744111967402"
+    },
+    {
+      "key": "day",
+      "value": "2026-12-02"
+    },
+    {
+      "key": "tripId",
+      "value": "example_trip"
+    },
+    {
+      "key": "tollId",
+      "value": "example_toll"
+    },
+    {
+      "key": "vehiclesPath",
+      "value": "../data/vehicles.csv"
+    },
+    {
+      "key": "gpsPath",
+      "value": "../data/gps_2026-12.parquet"
+    },
+    {
+      "key": "allowPaidCalls",
+      "value": "false"
+    }
+  ],
+  "item": [
+    {
+      "name": "Backend reads and local processing",
+      "item": [
+        {
+          "name": "Overview",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/summary"
+          }
+        },
+        {
+          "name": "List vehicles",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/vehicles"
+          }
+        },
+        {
+          "name": "Get vehicle",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/vehicles/{{vehicleId}}"
+          }
+        },
+        {
+          "name": "List a vehicle's trips",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/vehicles/{{vehicleId}}/trips"
+          }
+        },
+        {
+          "name": "List trips",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/trips"
+          }
+        },
+        {
+          "name": "Get trip detail and route",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/trips/{{tripId}}"
+          }
+        },
+        {
+          "name": "List toll transactions",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/tolls"
+          }
+        },
+        {
+          "name": "Get a toll transaction",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/tolls/{{tollId}}"
+          }
+        },
+        {
+          "name": "List import reports",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/import/reports"
+          }
+        },
+        {
+          "name": "Get persisted processing counts",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/processing/status"
+          }
+        },
+        {
+          "name": "Download trips CSV",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/exports/trips"
+          }
+        },
+        {
+          "name": "Download tolls CSV",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/exports/tolls"
+          }
+        },
+        {
+          "name": "Download daily summary CSV",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/exports/daily-summary"
+          }
+        },
+        {
+          "name": "Import server-side vehicle CSV",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/import/vehicles",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"file_path\": \"{{vehiclesPath}}\",\n  \"batch_size\": 500\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Import server-side GPS Parquet",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/import/gps",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"file_path\": \"{{gpsPath}}\",\n  \"batch_size\": 500\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Upload vehicle CSV",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/import/upload/vehicles",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": []
+                }
+              ]
+            },
+            "description": "Choose a local file in the file field."
+          }
+        },
+        {
+          "name": "Upload GPS Parquet",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/import/upload/gps",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": []
+                }
+              ]
+            },
+            "description": "Choose a local file in the file field."
+          }
+        },
+        {
+          "name": "Detect and save trips",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/trips/detect",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"vehicles\": \"{{vehicleId}}\",\n  \"date\": \"{{day}}\",\n  \"min_trip_km\": 1\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "TollGuru routes (opt-in)",
+      "item": [
+        {
+          "name": "Calculate per-trip tolls",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/tolls/process",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"vehicles\": \"{{vehicleId}}\",\n  \"date\": \"{{day}}\",\n  \"max_calls\": 3\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get('allowPaidCalls') !== 'true') pm.execution.skipRequest();"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Calculate legacy vehicle-day routes",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/tollguru/calculate",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"vehicles\": \"{{vehicleId}}\",\n  \"date\": \"{{day}}\",\n  \"max_calls\": 3\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get('allowPaidCalls') !== 'true') pm.execution.skipRequest();"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Compare Day 3 strategies",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/day3/analyze?vehicle={{vehicleId}}&date={{day}}"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.collectionVariables.get('allowPaidCalls') !== 'true') pm.execution.skipRequest();"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

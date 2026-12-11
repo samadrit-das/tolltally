@@ -1,0 +1,17 @@
+FROM rust:bookworm AS build
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --release --locked --bin tolltally && install target/release/tolltally /usr/local/bin/tolltally
+
+FROM python:3.13-slim-bookworm
+WORKDIR /app
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+COPY --from=build /usr/local/bin/tolltally /usr/local/bin/tolltally
+COPY processors ./processors
+ENV HOST=0.0.0.0 PORT=8080 IMPORT_DIR=/data PYTHON_COMMAND=python
+EXPOSE 8080
+CMD ["tolltally"]
