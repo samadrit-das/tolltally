@@ -1,8 +1,7 @@
-# TollTally — Product Notes (Day 1)
+# TollTally
 
 **Project:** TollTally Engineering Challenge  
-**Date:** 2026-12-10  
-**Source:** TollTally dashboard screenshots provided for this challenge and MapUp engineering challenge brief.
+**Date:** 2026-12-10
 
 ## TollTally explained to a fleet manager in three sentences
 
@@ -63,9 +62,3 @@ These are **observations and proposals**, not verified product bugs or performan
 3. **Actionable cost insights:** Historical toll spending is visible; a ranking of most expensive roads and toll cost per kilometre could help identify what deserves investigation.
 4. **Navigation between records:** A useful workflow is Dashboard → Vehicle → Trip → Toll Transaction, retaining date filters throughout.
 5. **Transparency for calculated rates:** When multiple rates (tag/plate/cash/express) are shown, clearly indicate which rate is applied to each trip total.
-
-### Not yet tested
-
-- Actual page speed or performance: **not measured**.
-- Whether the current product already implements every proposed improvement: **not verified**.
-- Numerical alignment against the real TollTally system: **pending matched vehicle/day comparison**.
