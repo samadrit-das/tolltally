@@ -8,7 +8,7 @@ import { DateRangePicker } from '@/components/shared/date-range-picker';
 import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { refreshAllData } from '@/hooks/use-tolltally';
-import { api } from '@/services/api';
+import { api, isHttpMode } from '@/services/api';
 
 interface TopbarProps {
   title: string;
@@ -27,7 +27,7 @@ export function Topbar({ title, showDateRange, onOpenMenu }: TopbarProps) {
       </div>
       <div className="flex flex-wrap items-center gap-2">
         {showDateRange ? <DateRangePicker /> : null}
-        <DemoMenu />
+        {!isHttpMode && <DemoMenu />}
       </div>
     </header>
   );

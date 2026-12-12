@@ -1,7 +1,7 @@
 'use client';
 
 import { AlertTriangle, Download, Gauge, Receipt, Wallet } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { DataState } from '@/components/shared/data-state';
 import { SELECT_CLASS } from '@/components/shared/form-styles';
@@ -10,11 +10,11 @@ import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useDateRange } from '@/hooks/use-date-range';
-import { useTolls, useTollSummary, useVehicleConfig } from '@/hooks/use-tolltally';
+import { useToll, useTolls, useTollSummary, useVehicleConfig } from '@/hooks/use-tolltally';
 import { downloadBlob } from '@/lib/download';
 import { getErrorMessage } from '@/lib/errors';
 import { formatCurrency, formatDateTime, formatInteger } from '@/lib/format';
-import { api } from '@/services/api';
+import { api, isHttpMode } from '@/services/api';
 import type { SortDirection, TollFilters, TollSortKey, TollType } from '@/types';
 import { TransactionDetailSheet } from './transaction-detail-sheet';
 
@@ -42,6 +42,7 @@ export const TOLL_TYPE_LABEL: Record<TollType, string> = {
   barrier: 'Barrier',
   ticket: 'Ticket',
   open_road: 'Open road',
+  unknown: 'Unknown',
 };
 
 const PAGE_SIZE = 12;
@@ -56,6 +57,8 @@ export function TransactionsView() {
   const [sortDir, setSortDir] = useState<SortDirection>('desc');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+
+  useEffect(() => setPage(1), [filters.from, filters.to]);
 
   const scope = {
     ...VIEW_FILTERS[view],
@@ -99,7 +102,7 @@ export function TransactionsView() {
   async function exportCsv() {
     setExporting(true);
     try {
-      const blob = await api.exportTolls({ ...filters, ...scope });
+      const blob = await api.exportTolls({ ...filters, ...(isHttpMode ? { vehicleId: scope.vehicleId } : scope) });
       downloadBlob(blob, 'tolls.csv');
     } catch (error) {
       toast.error(getErrorMessage(error, 'Could not export transactions.'));
@@ -108,13 +111,13 @@ export function TransactionsView() {
     }
   }
 
-  const selectedToll = tolls.data?.items.find((toll) => toll.id === selectedId) ?? null;
+  const detail = useToll(selectedId);
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Transactions"
-        description="Calculated toll crossings from GPS and transponder detections. Open a row for rate details and the related trip."
+        description={isHttpMode ? "Calculated toll crossings. Open a row for the charge basis and related trip." : "Calculated toll crossings from GPS and transponder detections."}
         actions={
           <Button variant="outline" onClick={() => void exportCsv()} disabled={exporting}>
             <Download aria-hidden />
@@ -126,10 +129,10 @@ export function TransactionsView() {
       <DataState data={summary.data} error={summary.error} onRetry={() => void summary.mutate()} rows={2} loadingLabel="Loading toll summary">
         {(stats) => (
           <section aria-label="Toll summary" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <KpiCard label="Toll expense" value={formatCurrency(stats.totalTollExpense)} icon={Wallet} tone="blue" />
-            <KpiCard label="Transactions" value={formatInteger(stats.totalTolls)} hint={`${formatInteger(stats.gpsTolls)} GPS-detected`} icon={Receipt} tone="mint" />
-            <KpiCard label="Average toll" value={formatCurrency(stats.averageToll)} hint={`Highest ${formatCurrency(stats.highestToll)}`} icon={Gauge} tone="lavender" />
-            <KpiCard label="Uncertain" value={formatInteger(stats.uncertainTolls)} hint="Needs review" icon={AlertTriangle} tone="peach" />
+            <KpiCard label="Toll expense" value={formatCurrency(stats.totalTollExpense, stats.currency, stats.costs)} icon={Wallet} tone="blue" />
+            <KpiCard label="Transactions" value={formatInteger(stats.totalTolls)} hint={isHttpMode ? undefined : `${formatInteger(stats.gpsTolls)} GPS-detected`} icon={Receipt} tone="mint" />
+            <KpiCard label="Average toll" value={formatCurrency(stats.averageToll, stats.currency)} hint={`Highest ${formatCurrency(stats.highestToll, stats.currency)}`} icon={Gauge} tone="lavender" />
+            {!isHttpMode && <KpiCard label="Uncertain" value={formatInteger(stats.uncertainTolls)} hint="Needs review" icon={AlertTriangle} tone="peach" />}
           </section>
         )}
       </DataState>
@@ -137,7 +140,7 @@ export function TransactionsView() {
       <div className="flex flex-col gap-4">
         <Tabs value={view} onValueChange={(value) => changeView(value as TransactionView)}>
           <TabsList className="h-auto flex-wrap">
-            {(Object.keys(VIEW_LABELS) as TransactionView[]).map((key) => (
+            {(isHttpMode ? ['all', 'barrier', 'ticket'] as const : Object.keys(VIEW_LABELS) as TransactionView[]).map((key) => (
               <TabsTrigger key={key} value={key}>
                 {VIEW_LABELS[key]}
               </TabsTrigger>
@@ -174,7 +177,10 @@ export function TransactionsView() {
       <DataState data={tolls.data} error={tolls.error} onRetry={() => void tolls.mutate()} rows={8} loadingLabel="Loading transactions">
         {(result) =>
           result.items.length === 0 ? (
-            <EmptyState title="No transactions match these filters" description="Try another period, vehicle, or view." />
+            <>
+              <EmptyState title="No transactions on this page" description="Try another period, vehicle, or view." />
+              {result.page > 1 && <Pagination page={result.page} pageCount={result.pageCount} total={result.total} onPageChange={setPage} />}
+            </>
           ) : (
             <>
               <div className="overflow-x-auto rounded-xl border border-border bg-card surface-card">
@@ -185,7 +191,7 @@ export function TransactionsView() {
                       <TableHead>Road</TableHead>
                       <TableHead>Vehicle</TableHead>
                       <SortableHead label="Time" active={sortBy === 'timestamp'} direction={sortDir} onSort={() => toggleSort('timestamp')} />
-                      <TableHead>Detection</TableHead>
+                      {!isHttpMode && <TableHead>Detection</TableHead>}
                       <TableHead>Type</TableHead>
                       <TableHead>Status</TableHead>
                       <SortableHead
@@ -208,7 +214,7 @@ export function TransactionsView() {
                         <TableCell>{toll.road}</TableCell>
                         <TableCell>{vehicleNames.get(toll.vehicleId) ?? toll.vehicleId}</TableCell>
                         <TableCell className="whitespace-nowrap">{formatDateTime(toll.timestamp)}</TableCell>
-                        <TableCell>{toll.detection}</TableCell>
+                        {!isHttpMode && <TableCell>{toll.detection ?? '—'}</TableCell>}
                         <TableCell>{TOLL_TYPE_LABEL[toll.tollType]}</TableCell>
                         <TableCell>
                           {toll.status === 'uncertain' ? (
@@ -217,7 +223,7 @@ export function TransactionsView() {
                             <StatusBadge tone="mint">Calculated</StatusBadge>
                           )}
                         </TableCell>
-                        <TableCell className="text-right font-medium tabular-nums">{formatCurrency(toll.calculatedToll)}</TableCell>
+                        <TableCell className="text-right font-medium tabular-nums">{formatCurrency(toll.calculatedToll, toll.currency)}</TableCell>
                       </TableRow>
                     ))}
                   </TableBody>
@@ -230,8 +236,11 @@ export function TransactionsView() {
       </DataState>
 
       <TransactionDetailSheet
-        toll={selectedToll}
-        vehicleName={selectedToll ? vehicleNames.get(selectedToll.vehicleId) : undefined}
+        open={selectedId !== null}
+        toll={detail.data}
+        error={detail.error}
+        onRetry={() => void detail.mutate()}
+        vehicleName={detail.data ? vehicleNames.get(detail.data.vehicleId) : undefined}
         onOpenChange={(open) => {
           if (!open) setSelectedId(null);
         }}

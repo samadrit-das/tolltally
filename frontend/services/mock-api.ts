@@ -1,4 +1,4 @@
-import { buildMockDataset, type MockDataset, type TripRecord } from '@/data/mock-data';
+import { buildMockDataset, type MockDataset, type MockToll, type TripRecord } from '@/data/mock-data';
 import {
   AXLE_OPTIONS,
   DATA_END,
@@ -43,7 +43,6 @@ import type {
   TripSummary,
   TollFilters,
   TollSummary,
-  TollTransaction,
   TrendFilters,
   TrendGranularity,
   TrendPoint,
@@ -72,7 +71,7 @@ interface Snapshot {
   vehicleById: Map<string, Vehicle>;
   trips: TripRecord[];
   tripById: Map<string, TripRecord>;
-  tolls: TollTransaction[];
+  tolls: MockToll[];
 }
 
 interface Bucket {
@@ -112,7 +111,7 @@ function snapshot(): Snapshot {
   const trips = base().trips.map((trip): TripRecord =>
     resolved.has(trip.id) && trip.status === 'flagged' ? { ...trip, status: 'completed', flagReason: null } : trip,
   );
-  const tolls = base().tolls.map((toll): TollTransaction =>
+  const tolls = base().tolls.map((toll): MockToll =>
     resolved.has(toll.tripId) && toll.status === 'uncertain' ? { ...toll, status: 'calculated' } : toll,
   );
   return {
@@ -132,7 +131,7 @@ function scopedTrips(s: Snapshot, scope: Scope): TripRecord[] {
 }
 
 /** Toll dates follow their trip's start day so toll totals always match trip totals. */
-function scopedTolls(s: Snapshot, scope: Scope): TollTransaction[] {
+function scopedTolls(s: Snapshot, scope: Scope): MockToll[] {
   return s.tolls.filter((toll) => {
     const trip = s.tripById.get(toll.tripId);
     return (
@@ -171,7 +170,7 @@ function matchesSearch(search: string | undefined, fields: string[]): boolean {
   return fields.some((field) => field.toLowerCase().includes(query));
 }
 
-const TRIP_SORT: Record<TripSortKey, (trip: Trip) => number> = {
+const TRIP_SORT: Record<TripSortKey, (trip: TripRecord) => number> = {
   startTime: (trip) => Date.parse(trip.startTime),
   tollCost: (trip) => trip.tollCost,
   distanceKm: (trip) => trip.distanceKm,
@@ -193,7 +192,7 @@ function filterTrips(s: Snapshot, filters: TripFilters): TripRecord[] {
   });
 }
 
-function filterTolls(s: Snapshot, filters: TollFilters): TollTransaction[] {
+function filterTolls(s: Snapshot, filters: TollFilters): MockToll[] {
   return scopedTolls(s, filters).filter((toll) => {
     if (filters.tripId && toll.tripId !== filters.tripId) return false;
     if (filters.road && toll.road !== filters.road) return false;
@@ -217,7 +216,7 @@ function nextVehicleId(s: Snapshot): string {
   return `TRK-${highest + 1}`;
 }
 
-function summarizeVehicle(s: Snapshot, vehicle: Vehicle, scope: Scope): VehicleSummary {
+function summarizeVehicle(s: Snapshot, vehicle: Vehicle, scope: Scope): Vehicle & VehicleSummary & { tollExpense: number } {
   const trips = scopedTrips(s, { ...scope, vehicleId: vehicle.id });
   const tolls = scopedTolls(s, { ...scope, vehicleId: vehicle.id });
   const distanceKm = roundKm(trips.reduce((sum, trip) => sum + trip.distanceKm, 0));
@@ -238,7 +237,7 @@ function summarizeVehicle(s: Snapshot, vehicle: Vehicle, scope: Scope): VehicleS
   };
 }
 
-function roadExpenses(tolls: TollTransaction[]): RoadExpense[] {
+function roadExpenses(tolls: MockToll[]): RoadExpense[] {
   const groups = new Map<string, { cents: number; crossings: number; facilities: Set<string> }>();
   for (const toll of tolls) {
     const group = groups.get(toll.road) ?? { cents: 0, crossings: 0, facilities: new Set<string>() };
@@ -560,7 +559,7 @@ function processingJob(kind: 'trips' | 'tolls', startedAt: string, s: Snapshot):
   });
 }
 
-function toCsvTollRows(tolls: TollTransaction[]) {
+function toCsvTollRows(tolls: MockToll[]) {
   return tolls.map((toll) => [
     toll.id,
     toll.vehicleId,
@@ -667,7 +666,7 @@ export const mockApi: TollTallyAPI = {
 
   async getFacilityActivity(filters) {
     await wait(READ_LATENCY_MS);
-    const groups = new Map<string, { facility: TollTransaction; count: number; cents: number }>();
+    const groups = new Map<string, { facility: MockToll; count: number; cents: number }>();
     for (const toll of scopedTolls(snapshot(), filters)) {
       const group = groups.get(toll.facilityId) ?? { facility: toll, count: 0, cents: 0 };
       group.count += 1;
@@ -858,8 +857,8 @@ export const mockApi: TollTallyAPI = {
     await wait(READ_LATENCY_MS);
     const sortValue =
       filters.sortBy === 'calculatedToll'
-        ? (toll: TollTransaction) => toll.calculatedToll
-        : (toll: TollTransaction) => Date.parse(toll.timestamp);
+        ? (toll: MockToll) => toll.calculatedToll
+        : (toll: MockToll) => Date.parse(toll.timestamp);
     const sorted = sortByNumber(filterTolls(snapshot(), filters), sortValue, filters.sortDir ?? 'desc');
     return paginate(sorted, filters.page, filters.pageSize);
   },
@@ -1036,7 +1035,7 @@ export const mockApi: TollTallyAPI = {
           trips: summary.totalTrips,
         }),
       );
-    return sortByNumber(efficiency, (row) => row.costPerKm);
+    return sortByNumber(efficiency, (row) => row.costPerKm ?? 0);
   },
 
   async getRecurringRoutes(filters = {}) {

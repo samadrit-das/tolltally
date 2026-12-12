@@ -19,10 +19,12 @@ export const TOLL_TYPE_LABELS: Record<TollType, string> = {
   barrier: 'Barrier',
   ticket: 'Ticket',
   open_road: 'Open road',
+  unknown: 'Unknown',
 };
 
 export const TRIP_STATUS_LABELS: Record<TripStatus, string> = {
   completed: 'Completed',
+  detected: 'Detected',
   flagged: 'Flagged',
   processing_failed: 'Processing failed',
 };

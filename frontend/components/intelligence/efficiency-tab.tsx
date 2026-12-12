@@ -7,6 +7,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { useCostPerKm } from '@/hooks/use-tolltally';
 import { formatCostPerKm, formatCurrency, formatInteger, formatKm } from '@/lib/format';
 
+import { groupBy } from '@/services/http-analytics';
+
 export function EfficiencyTab() {
   const efficiency = useCostPerKm();
 
@@ -18,11 +20,13 @@ export function EfficiencyTab() {
             <EmptyState title="No distance data in this period" />
           ) : (
             <div className="space-y-6">
-              <HorizontalBarChart
-                data={rows.map((row) => ({ label: row.name, value: row.costPerKm }))}
-                seriesName="Cost per km"
-                formatValue={formatCostPerKm}
-              />
+              {[...groupBy(rows, (row) => row.currency ?? 'USD')].map(([currency, group]) => {
+                const data = group.flatMap((row) => row.costPerKm === null ? [] : [{ label: row.name, value: row.costPerKm }]);
+                return data.length > 0 && <HorizontalBarChart key={currency}
+                  data={data} seriesName={`Cost per km (${currency})`}
+                  formatValue={(amount) => formatCostPerKm(amount, currency)}
+                />;
+              })}
               <div className="overflow-x-auto">
                 <Table>
                   <TableHeader>
@@ -40,8 +44,8 @@ export function EfficiencyTab() {
                         <TableCell className="font-medium">{row.name}</TableCell>
                         <TableCell className="text-right tabular-nums">{formatInteger(row.trips)}</TableCell>
                         <TableCell className="text-right tabular-nums">{formatKm(row.distanceKm)}</TableCell>
-                        <TableCell className="text-right tabular-nums">{formatCurrency(row.tollExpense)}</TableCell>
-                        <TableCell className="text-right font-medium tabular-nums">{formatCostPerKm(row.costPerKm)}</TableCell>
+                        <TableCell className="text-right tabular-nums">{formatCurrency(row.tollExpense, row.currency, row.costs)}</TableCell>
+                        <TableCell className="text-right font-medium tabular-nums">{formatCostPerKm(row.costPerKm, row.currency)}</TableCell>
                       </TableRow>
                     ))}
                   </TableBody>

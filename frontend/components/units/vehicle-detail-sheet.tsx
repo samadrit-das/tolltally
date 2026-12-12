@@ -33,7 +33,7 @@ export function VehicleDetailSheet({ vehicleId, onOpenChange }: VehicleDetailShe
               <SheetHeader>
                 <SheetTitle>{details.name}</SheetTitle>
                 <SheetDescription>
-                  {details.vehicleType} · {details.axles}-axle · {details.sizeClass} · {details.lengthFt} ft
+                  {[details.vehicleType, details.axles && `${details.axles}-axle`, details.sizeClass, details.lengthFt !== null && `${details.lengthFt} ft`].filter(Boolean).join(' · ') || details.id}
                 </SheetDescription>
               </SheetHeader>
 
@@ -41,10 +41,11 @@ export function VehicleDetailSheet({ vehicleId, onOpenChange }: VehicleDetailShe
                 <dl className="grid grid-cols-2 gap-4 text-sm">
                   <Stat label="Trips" value={formatInteger(details.totalTrips)} />
                   <Stat label="Distance" value={formatKm(details.totalDistanceKm)} />
-                  <Stat label="Toll expense" value={formatCurrency(details.tollExpense)} />
-                  <Stat label="Cost per km" value={formatCostPerKm(details.costPerKm)} />
+                  <Stat label="Toll expense" value={formatCurrency(details.tollExpense, details.currency, details.costs)} />
+                  <Stat label="Cost per km" value={formatCostPerKm(details.costPerKm, details.currency)} />
                   <Stat label="Crossings" value={formatInteger(details.tollCount)} />
                   <Stat label="Last trip" value={details.lastTripAt ? formatDateTime(details.lastTripAt) : '—'} />
+                  <Stat label="Last GPS fix" value={formatDateTime(details.gpsHealth.lastAvailableAt)} />
                 </dl>
 
                 <SectionCard title="Toll spend trend">
@@ -57,9 +58,9 @@ export function VehicleDetailSheet({ vehicleId, onOpenChange }: VehicleDetailShe
                   ) : (
                     <ul className="divide-y divide-border text-sm">
                       {details.topRoads.map((road) => (
-                        <li key={road.road} className="flex justify-between gap-3 py-2">
+                        <li key={`${road.currency}-${road.road}`} className="flex justify-between gap-3 py-2">
                           <span className="truncate">{road.road}</span>
-                          <span className="shrink-0 tabular-nums">{formatCurrency(road.totalCost)}</span>
+                          <span className="shrink-0 tabular-nums">{formatCurrency(road.totalCost, road.currency)}</span>
                         </li>
                       ))}
                     </ul>
@@ -78,7 +79,7 @@ export function VehicleDetailSheet({ vehicleId, onOpenChange }: VehicleDetailShe
                               {trip.originName} → {trip.destinationName}
                             </span>
                             <span className="block text-xs text-muted-foreground">
-                              {formatDateTime(trip.startTime)} · {formatCurrency(trip.tollCost)}
+                              {formatDateTime(trip.startTime)} · {formatCurrency(trip.tollCost, trip.currency, trip.costs)}
                             </span>
                           </Link>
                         </li>
@@ -90,7 +91,7 @@ export function VehicleDetailSheet({ vehicleId, onOpenChange }: VehicleDetailShe
                 <SectionCard title="GPS health">
                   <div className="space-y-2 text-sm">
                     <StatusBadge tone={SEVERITY_TONE[details.gpsHealth.severity]}>
-                      {details.gpsHealth.status === 'healthy' ? 'Healthy' : details.gpsHealth.issueType}
+                      {details.gpsHealth.status === 'healthy' ? 'Healthy' : details.gpsHealth.status === 'unknown' ? 'Unknown' : details.gpsHealth.issueType}
                     </StatusBadge>
                     <p className="text-muted-foreground">{details.gpsHealth.explanation}</p>
                   </div>

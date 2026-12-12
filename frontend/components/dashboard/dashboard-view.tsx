@@ -19,6 +19,8 @@ import {
   useVehicleRanking,
 } from '@/hooks/use-tolltally';
 import { formatCurrency, formatInteger, formatShortDateKey } from '@/lib/format';
+import { isHttpMode } from '@/services/api';
+import { groupBy } from '@/services/http-analytics';
 import type { TrendGranularity } from '@/types';
 import { DashboardActivityGrid } from './dashboard-widgets';
 
@@ -47,12 +49,12 @@ export function DashboardView() {
       <DataState data={summary.data} error={summary.error} onRetry={() => void summary.mutate()} rows={2} loadingLabel="Loading fleet metrics">
         {(fleet) => (
           <section aria-label="Key metrics" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
-            <KpiCard label="Toll expense" value={formatCurrency(fleet.totalTollExpense)} icon={Wallet} tone="blue" />
-            <KpiCard label="Trips" value={formatInteger(fleet.totalTrips)} hint={`${formatInteger(fleet.flaggedTrips)} flagged`} icon={Route} tone="mint" />
-            <KpiCard label="Active vehicles" value={`${fleet.activeVehicles} of ${fleet.totalVehicles}`} icon={Truck} tone="lavender" />
+            <KpiCard label="Toll expense" value={formatCurrency(fleet.totalTollExpense, fleet.currency, fleet.costs)} icon={Wallet} tone="blue" />
+            <KpiCard label="Trips" value={formatInteger(fleet.totalTrips)} hint={`${formatInteger(fleet.flaggedTrips)} ${isHttpMode ? 'failed' : 'flagged'}`} icon={Route} tone="mint" />
+            <KpiCard label={fleet.activeVehicles === null ? "Vehicles" : "Active vehicles"} value={fleet.activeVehicles === null ? formatInteger(fleet.totalVehicles) : `${fleet.activeVehicles} of ${fleet.totalVehicles}`} icon={Truck} tone="lavender" />
             <KpiCard label="Tolls calculated" value={formatInteger(fleet.totalTolls)} icon={Receipt} tone="peach" />
-            <KpiCard label="Average per trip" value={formatCurrency(fleet.averageTollPerTrip)} icon={Gauge} tone="yellow" />
-            <KpiCard label="High-cost tolls" value={formatInteger(fleet.highCostTolls)} icon={AlertTriangle} tone="pink" />
+            <KpiCard label="Average per trip" value={formatCurrency(fleet.averageTollPerTrip, fleet.currency)} icon={Gauge} tone="yellow" />
+            <KpiCard label="High-cost tolls" value={formatInteger(fleet.highCostTolls)} hint={isHttpMode ? "$25 USD or more" : undefined} icon={AlertTriangle} tone="pink" />
           </section>
         )}
       </DataState>
@@ -76,12 +78,14 @@ export function DashboardView() {
                 <EmptyState title="No tolls in this period" />
               ) : (
                 <div className="space-y-4">
-                  <ExpenseDonut slices={slices} />
+                  {[...groupBy(slices, (slice) => slice.currency ?? 'USD')].map(([currency, group]) => (
+                    <ExpenseDonut key={currency} slices={group} />
+                  ))}
                   <ul className="space-y-2 text-sm">
                     {slices.map((slice) => (
-                      <li key={slice.label} className="flex items-center justify-between gap-3">
+                      <li key={`${slice.currency}-${slice.label}`} className="flex items-center justify-between gap-3">
                         <span>{slice.label}</span>
-                        <span className="tabular-nums text-muted-foreground">{formatCurrency(slice.tollExpense)}</span>
+                        <span className="tabular-nums text-muted-foreground">{formatCurrency(slice.tollExpense, slice.currency)}</span>
                       </li>
                     ))}
                   </ul>
@@ -112,11 +116,15 @@ export function DashboardView() {
               rows.length === 0 ? (
                 <EmptyState title="No vehicle activity in this period" />
               ) : (
-                <HorizontalBarChart
-                  data={rows.map((row) => ({ label: row.name, value: row.tollExpense }))}
-                  seriesName="Toll expense"
-                  formatValue={formatCurrency}
-                />
+                <div className="space-y-4">
+                  {[...groupBy(rows, (row) => row.currency ?? 'USD')].map(([currency, group]) => (
+                    <HorizontalBarChart key={currency}
+                      data={group.map((row) => ({ label: row.name, value: row.tollExpense }))}
+                      seriesName={`Toll expense (${currency})`}
+                      formatValue={(amount) => formatCurrency(amount, currency)}
+                    />
+                  ))}
+                </div>
               )
             }
           </DataState>
@@ -125,7 +133,7 @@ export function DashboardView() {
 
       <SectionCard title="Toll activity by facility" description="Circle size shows how many crossings each facility recorded.">
         <DataState data={facilities.data} error={facilities.error} onRetry={() => void facilities.mutate()} rows={6} loadingLabel="Loading facility map">
-          {(list) => <TollActivityMap facilities={list} />}
+          {(list) => list.length > 0 ? <TollActivityMap facilities={list} /> : <EmptyState title="No tolls with mapped locations" />}
         </DataState>
       </SectionCard>
 

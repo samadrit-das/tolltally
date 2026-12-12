@@ -6,7 +6,8 @@ import { DataState } from '@/components/shared/data-state';
 import { EmptyState, SectionCard } from '@/components/shared/ui-kit';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useExpensiveRoads, useHourlyCosts } from '@/hooks/use-tolltally';
-import { formatCurrency, formatDecimal, formatInteger, formatPercent } from '@/lib/format';
+import { groupBy, totalCosts } from '@/services/http-analytics';
+import { formatCurrency, formatInteger, formatPercent } from '@/lib/format';
 
 export function CostDriversTab() {
   const roads = useExpensiveRoads();
@@ -21,11 +22,13 @@ export function CostDriversTab() {
               <EmptyState title="No road costs in this period" />
             ) : (
               <div className="space-y-6">
-                <HorizontalBarChart
-                  data={rows.slice(0, 8).map((row) => ({ label: row.road, value: row.totalCost }))}
-                  seriesName="Toll cost"
-                  formatValue={formatCurrency}
-                />
+                {[...groupBy(rows, (row) => row.currency ?? 'USD')].map(([currency, group]) => (
+                  <HorizontalBarChart key={currency}
+                    data={group.slice(0, 8).map((row) => ({ label: row.road, value: row.totalCost }))}
+                    seriesName={`Toll cost (${currency})`}
+                    formatValue={(amount) => formatCurrency(amount, currency)}
+                  />
+                ))}
                 <div className="overflow-x-auto">
                   <Table>
                     <TableHeader>
@@ -38,10 +41,10 @@ export function CostDriversTab() {
                     </TableHeader>
                     <TableBody>
                       {rows.map((row) => (
-                        <TableRow key={row.road}>
+                        <TableRow key={`${row.currency}-${row.road}`}>
                           <TableCell className="font-medium">{row.road}</TableCell>
                           <TableCell className="text-right tabular-nums">{formatInteger(row.crossings)}</TableCell>
-                          <TableCell className="text-right tabular-nums">{formatCurrency(row.averageCost)}</TableCell>
+                          <TableCell className="text-right tabular-nums">{formatCurrency(row.averageCost, row.currency)}</TableCell>
                           <TableCell className="text-right tabular-nums">{formatPercent(row.shareOfSpend)}</TableCell>
                         </TableRow>
                       ))}
@@ -65,14 +68,15 @@ export function CostDriversTab() {
           )}
         </DataState>
         <p className="mt-4 text-sm text-muted-foreground">
-          Average hourly spend is {formatCurrency(averageHourlyCost(hourly.data ?? []))}. Use this to spot peak-rate windows.
+          Average hourly spend is {averageHourlyCost(hourly.data ?? [])}. Use this to spot peak-rate windows.
         </p>
       </SectionCard>
     </div>
   );
 }
 
-function averageHourlyCost(hours: Array<{ totalCost: number }>): number {
-  if (hours.length === 0) return 0;
-  return Number(formatDecimal(hours.reduce((sum, hour) => sum + hour.totalCost, 0) / hours.length).replace(/,/g, ''));
+function averageHourlyCost(hours: Array<{ totalCost: number; costs?: Array<{ currency: string; cost: number }> }>) {
+  if (!hours.length) return '—';
+  const { costs } = totalCosts(hours.flatMap((hour) => hour.costs ?? [{ currency: 'USD', cost: hour.totalCost }]));
+  return costs.length ? costs.map((row) => formatCurrency(row.cost / hours.length, row.currency)).join(' · ') : formatCurrency(0, null);
 }

@@ -2,7 +2,8 @@
 
 import useSWR, { mutate } from 'swr';
 import { useDateRange } from '@/hooks/use-date-range';
-import { api } from '@/services/api';
+import { api, isHttpMode } from '@/services/api';
+import { getVehicleConfiguration } from '@/services/http-api';
 import type {
   TollFilters,
   TripFilters,
@@ -65,7 +66,7 @@ export function useVehicles(extra: WithoutDates<VehicleFilters> = {}) {
 
 /** Vehicle configuration ignores the reporting window: settings must always show every vehicle. */
 export function useVehicleConfig() {
-  return useApiData(['vehicle-config'], () => api.getVehicles({}));
+  return useApiData(['vehicle-config'], () => isHttpMode ? getVehicleConfiguration() : api.getVehicles({}));
 }
 
 export function useVehicle(id: string | null) {
@@ -104,6 +105,10 @@ export function useTollSummary(vehicleId?: string) {
   const { filters } = useDateRange();
   const scope = { ...filters, vehicleId };
   return useApiData(['toll-summary', scope], () => api.getTollSummary(scope));
+}
+
+export function useToll(id: string | null) {
+  return useSWR(id ? ['toll', id] : null, () => api.getToll(id!));
 }
 
 export function useImportJobs() {

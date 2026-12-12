@@ -2,6 +2,8 @@
 
 import Link from 'next/link';
 import type { ReactNode } from 'react';
+import { DataState } from '@/components/shared/data-state';
+import { isHttpMode } from '@/services/api';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { formatCurrency, formatDateTime } from '@/lib/format';
@@ -16,12 +18,15 @@ const RATE_LABELS: Record<keyof TollRates, string> = {
 };
 
 interface TransactionDetailSheetProps {
-  toll: TollTransaction | null;
+  open: boolean;
+  toll?: TollTransaction;
+  error?: unknown;
+  onRetry: () => void;
   vehicleName?: string;
   onOpenChange: (open: boolean) => void;
 }
 
-export function TransactionDetailSheet({ toll, vehicleName, onOpenChange }: TransactionDetailSheetProps) {
+export function TransactionDetailSheet({ open, toll, error, onRetry, vehicleName, onOpenChange }: TransactionDetailSheetProps) {
   const rates = toll
     ? (Object.keys(RATE_LABELS) as Array<keyof TollRates>).flatMap((key) => {
         const rate = toll.rates[key];
@@ -30,9 +35,11 @@ export function TransactionDetailSheet({ toll, vehicleName, onOpenChange }: Tran
     : [];
 
   return (
-    <Sheet open={toll !== null} onOpenChange={onOpenChange}>
+    <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent className="w-full overflow-y-auto sm:max-w-md">
-        {toll ? (
+        {!toll && <SheetHeader><SheetTitle>Toll transaction</SheetTitle></SheetHeader>}
+        <DataState data={toll} error={error} onRetry={onRetry} rows={4} loadingLabel="Loading toll transaction">
+          {(toll) => (
           <>
             <SheetHeader>
               <SheetTitle>{toll.facilityName}</SheetTitle>
@@ -43,15 +50,17 @@ export function TransactionDetailSheet({ toll, vehicleName, onOpenChange }: Tran
 
             <div className="space-y-6 px-4 pb-6">
               <dl className="grid grid-cols-2 gap-4 text-sm">
-                <Detail label="Amount" value={formatCurrency(toll.calculatedToll)} />
+                <Detail label="Amount" value={formatCurrency(toll.calculatedToll, toll.currency)} />
                 <Detail label="Status" value={toll.status === 'uncertain' ? 'Uncertain' : 'Calculated'} />
                 <Detail label="Vehicle" value={vehicleName ?? toll.vehicleId} />
-                <Detail label="Detection" value={toll.detection} />
+                {isHttpMode ? <Detail label="Charge basis" value={toll.chargeBasis ?? "—"} /> : <Detail label="Detection" value={toll.detection} />}
                 <Detail label="Toll type" value={TOLL_TYPE_LABEL[toll.tollType]} />
                 <Detail label="Entry → exit" value={`${toll.entryName} → ${toll.exitName}`} />
+                {toll.entryTime && <Detail label="Entry time" value={formatDateTime(toll.entryTime)} />}
+                {toll.exitTime && <Detail label="Exit time" value={formatDateTime(toll.exitTime)} />}
               </dl>
 
-              <section aria-labelledby="rates-heading" className="space-y-2">
+              {!isHttpMode && <section aria-labelledby="rates-heading" className="space-y-2">
                 <h3 id="rates-heading" className="text-sm font-semibold">
                   Published rates
                 </h3>
@@ -62,19 +71,20 @@ export function TransactionDetailSheet({ toll, vehicleName, onOpenChange }: Tran
                     {rates.map((item) => (
                       <li key={item.key} className="flex justify-between px-3 py-2">
                         <span>{item.label}</span>
-                        <span className="tabular-nums">{formatCurrency(item.rate)}</span>
+                        <span className="tabular-nums">{formatCurrency(item.rate, toll.currency)}</span>
                       </li>
                     ))}
                   </ul>
                 )}
-              </section>
+              </section>}
 
               <Button variant="outline" nativeButton={false} render={<Link href={`/trips/${toll.tripId}`} />}>
                 Open related trip
               </Button>
             </div>
           </>
-        ) : null}
+          )}
+        </DataState>
       </SheetContent>
     </Sheet>
   );

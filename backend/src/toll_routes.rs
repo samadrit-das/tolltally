@@ -30,7 +30,38 @@ pub struct CalculateResponse {
     pub api_calls: usize,
     pub results: Vec<CalculateResult>,
 }
+use serde_json::Value;
 
+fn price(value: Option<&Value>) -> Option<f64> {
+    let amount = match value? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.parse::<f64>().ok(),
+        Value::Object(o) => {
+            return price(o.get("value").or_else(|| o.get("amount")));
+        }
+        _ => None,
+    }?;
+
+    if amount.is_finite() && amount >= 0.0 {
+        Some(amount)
+    } else {
+        None
+    }
+}
+
+fn toll_charge(toll: &Value) -> Option<f64> {
+    // Tag-specific fields only. Do not silently mix payment methods.
+    ["tagCost", "tagPriCost"]
+        .iter()
+        .find_map(|key| price(toll.get(*key)))
+}
+
+fn route_charge(route: &Value) -> Option<f64> {
+    let costs = route.get("costs")?;
+
+    price(costs.get("tag"))
+        .or_else(|| price(costs.get("minimumTollCost")))
+}
 fn calculate_gps_distance(csv_text: &str) -> f64 {
     let mut total_km = 0.0;
     let mut previous: Option<(f64, f64)> = None;

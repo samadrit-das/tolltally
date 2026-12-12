@@ -6,6 +6,7 @@ import { EmptyState, SectionCard, StatusBadge, type Tone } from '@/components/sh
 import { Button } from '@/components/ui/button';
 import { useExpensiveRoads, useFlaggedTrips, useGpsHealth, useTolls, useTrips } from '@/hooks/use-tolltally';
 import { formatCurrency, formatDateTime, formatPercent } from '@/lib/format';
+import { isHttpMode } from '@/services/api';
 import type { GpsHealthReport, Severity } from '@/types';
 
 const SEVERITY_TONE: Record<Severity, Tone> = {
@@ -51,7 +52,7 @@ function RecentTransactionsCard() {
                     <p className="truncate text-sm font-medium">{toll.facilityName}</p>
                     <p className="text-xs text-muted-foreground">{formatDateTime(toll.timestamp)}</p>
                   </div>
-                  <span className="shrink-0 text-sm font-semibold tabular-nums">{formatCurrency(toll.calculatedToll)}</span>
+                  <span className="shrink-0 text-sm font-semibold tabular-nums">{formatCurrency(toll.calculatedToll, toll.currency)}</span>
                 </li>
               ))}
             </ul>
@@ -87,7 +88,7 @@ function RecentTripsCard() {
                       {trip.originName} → {trip.destinationName}
                     </p>
                     <p className="text-xs text-muted-foreground">
-                      {formatDateTime(trip.startTime)} · {formatCurrency(trip.tollCost)}
+                      {formatDateTime(trip.startTime)} · {formatCurrency(trip.tollCost, trip.currency, trip.costs)}
                     </p>
                   </Link>
                 </li>
@@ -103,11 +104,11 @@ function RecentTripsCard() {
 function FlaggedTripsCard() {
   const flagged = useFlaggedTrips();
   return (
-    <SectionCard title="Flagged trips" description="Trips that need review before totals are final.">
+    <SectionCard title={isHttpMode ? "Failed toll calculations" : "Flagged trips"} description="Trips that need review before totals are final.">
       <DataState data={flagged.data} error={flagged.error} onRetry={() => void flagged.mutate()} rows={3} loadingLabel="Loading flagged trips">
         {(trips) =>
           trips.length === 0 ? (
-            <EmptyState title="No flagged trips" description="Every trip in this period passed validation." />
+            <EmptyState title={isHttpMode ? "No failed calculations" : "No flagged trips"} />
           ) : (
             <ul className="divide-y divide-border">
               {trips.slice(0, 5).map((trip) => (
@@ -145,11 +146,11 @@ function TopRoadsCard() {
           ) : (
             <ul className="space-y-4">
               {rows.slice(0, 5).map((road) => (
-                <li key={road.road} className="space-y-1.5">
+                <li key={`${road.currency}-${road.road}`} className="space-y-1.5">
                   <div className="flex items-center justify-between gap-3 text-sm">
                     <span className="truncate font-medium">{road.road}</span>
                     <span className="shrink-0 tabular-nums text-muted-foreground">
-                      {formatCurrency(road.totalCost)} · {formatPercent(road.shareOfSpend)}
+                      {formatCurrency(road.totalCost, road.currency)} · {formatPercent(road.shareOfSpend)}
                     </span>
                   </div>
                   <div className="h-2 overflow-hidden rounded-full bg-secondary">
@@ -177,7 +178,7 @@ function GpsHealthCard() {
         {(reports) => {
           const warnings = reports.filter((report: GpsHealthReport) => report.status === 'warning');
           return warnings.length === 0 ? (
-            <EmptyState title="All vehicles report healthy GPS" />
+            <EmptyState title={reports.some((report) => report.status === 'unknown') ? "No warnings in available GPS diagnostics" : "All vehicles report healthy GPS"} />
           ) : (
             <ul className="divide-y divide-border">
               {warnings.slice(0, 5).map((report) => (

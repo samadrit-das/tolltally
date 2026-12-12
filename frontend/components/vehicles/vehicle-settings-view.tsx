@@ -11,7 +11,7 @@ import { Switch } from '@/components/ui/switch';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { refreshAllData, useVehicleConfig } from '@/hooks/use-tolltally';
 import { getErrorMessage } from '@/lib/errors';
-import { api } from '@/services/api';
+import { api, isHttpMode } from '@/services/api';
 import type { Vehicle, VehicleSummary } from '@/types';
 import { VehicleFormDialog } from './vehicle-form-dialog';
 
@@ -33,6 +33,7 @@ export function VehicleSettingsView() {
   }
 
   async function toggleActive(vehicle: VehicleSummary, active: boolean) {
+    if (vehicle.origin === 'backend') return;
     setBusyId(vehicle.id);
     try {
       await api.setVehicleStatus(vehicle.id, active);
@@ -62,19 +63,19 @@ export function VehicleSettingsView() {
     <div className="space-y-6">
       <PageHeader
         title="Vehicle Settings"
-        description="Configure each unit's type, axles, size class, and transponder. Inactive units are kept for history but excluded from new calculations."
-        actions={
+        description={isHttpMode ? "View vehicle configuration. Import a vehicle CSV to update the backend." : "Configure each unit’s type, axles, size class, and transponder."}
+        actions={isHttpMode ? undefined : (
           <Button onClick={openCreate}>
             <Plus aria-hidden />
             Add vehicle
           </Button>
-        }
+        )}
       />
 
       <DataState data={vehicles.data} error={vehicles.error} onRetry={() => void vehicles.mutate()} rows={6} loadingLabel="Loading vehicles">
         {(rows) =>
           rows.length === 0 ? (
-            <EmptyState title="No vehicles yet" description="Add a vehicle or import a vehicle file to get started." />
+            <EmptyState title="No vehicles yet" description={isHttpMode ? "Import a vehicle CSV to get started." : "Add a vehicle or import a vehicle file to get started."} />
           ) : (
             <div className="overflow-x-auto rounded-xl border border-border bg-card surface-card">
               <Table>
@@ -87,34 +88,34 @@ export function VehicleSettingsView() {
                     <TableHead>Plate</TableHead>
                     <TableHead>Transponder</TableHead>
                     <TableHead>Status</TableHead>
-                    <TableHead className="text-right">
+                    {!isHttpMode && <TableHead className="text-right">
                       <span className="sr-only">Actions</span>
-                    </TableHead>
+                    </TableHead>}
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {rows.map((vehicle) => (
                     <TableRow key={vehicle.id}>
                       <TableCell className="font-medium">{vehicle.name}</TableCell>
-                      <TableCell>{vehicle.vehicleType}</TableCell>
-                      <TableCell>{vehicle.axles}</TableCell>
+                      <TableCell>{vehicle.vehicleType ?? '—'}</TableCell>
+                      <TableCell>{vehicle.axles ?? '—'}</TableCell>
                       <TableCell>
-                        {vehicle.sizeClass} · {vehicle.lengthFt} ft
+                        {[vehicle.sizeClass, vehicle.lengthFt === null ? null : `${vehicle.lengthFt} ft`].filter(Boolean).join(' · ') || '—'}
                       </TableCell>
                       <TableCell>{vehicle.licensePlate ?? '—'}</TableCell>
                       <TableCell>{vehicle.transponderId ?? '—'}</TableCell>
                       <TableCell>
                         <div className="flex items-center gap-2">
-                          <Switch
+                          {vehicle.origin !== 'backend' && <Switch
                             checked={vehicle.active}
                             disabled={busyId === vehicle.id}
                             onCheckedChange={(checked) => void toggleActive(vehicle, checked)}
                             aria-label={`Active status for ${vehicle.name}`}
-                          />
-                          <StatusBadge tone={vehicle.active ? 'mint' : 'yellow'}>{vehicle.active ? 'Active' : 'Inactive'}</StatusBadge>
+                          />}
+                          <StatusBadge tone={vehicle.active ? 'mint' : 'yellow'}>{vehicle.active === null ? 'Unknown' : vehicle.active ? 'Active' : 'Inactive'}</StatusBadge>
                         </div>
                       </TableCell>
-                      <TableCell>
+                      {!isHttpMode && vehicle.origin !== 'backend' && <TableCell>
                         <div className="flex justify-end gap-1">
                           <Button variant="ghost" size="icon-sm" aria-label={`Edit ${vehicle.name}`} onClick={() => openEdit(vehicle)}>
                             <Pencil aria-hidden />
@@ -130,7 +131,7 @@ export function VehicleSettingsView() {
                             <Trash2 aria-hidden />
                           </Button>
                         </div>
-                      </TableCell>
+                      </TableCell>}
                     </TableRow>
                   ))}
                 </TableBody>

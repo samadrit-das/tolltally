@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { Download, Flag, Gauge, Route, Wallet } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { DataState } from '@/components/shared/data-state';
 import { SELECT_CLASS } from '@/components/shared/form-styles';
@@ -14,24 +14,26 @@ import { useTripSummary, useTrips, useVehicleConfig } from '@/hooks/use-tolltall
 import { downloadBlob } from '@/lib/download';
 import { getErrorMessage } from '@/lib/errors';
 import { formatCurrency, formatDateTime, formatDuration, formatInteger, formatKm } from '@/lib/format';
-import { api } from '@/services/api';
+import { api, isHttpMode } from '@/services/api';
 import type { GpsQuality, SortDirection, TripSortKey, TripStatus } from '@/types';
 
 const STATUS_OPTIONS: Array<{ value: TripStatus | 'all'; label: string }> = [
   { value: 'all', label: 'All statuses' },
   { value: 'completed', label: 'Completed' },
-  { value: 'flagged', label: 'Flagged' },
+  isHttpMode ? { value: 'detected', label: 'Detected' } : { value: 'flagged', label: 'Flagged' },
   { value: 'processing_failed', label: 'Processing failed' },
 ];
 
 const STATUS_TONE: Record<TripStatus, Tone> = {
   completed: 'mint',
+  detected: 'blue',
   flagged: 'pink',
   processing_failed: 'peach',
 };
 
 const QUALITY_TONE: Record<GpsQuality, Tone> = {
   good: 'mint',
+  unknown: 'blue',
   fair: 'yellow',
   poor: 'pink',
 };
@@ -47,6 +49,8 @@ export function TripsView() {
   const [sortBy, setSortBy] = useState<TripSortKey>('startTime');
   const [sortDir, setSortDir] = useState<SortDirection>('desc');
   const [exporting, setExporting] = useState(false);
+
+  useEffect(() => setPage(1), [filters.from, filters.to]);
 
   const scope = {
     vehicleId: vehicleId === 'all' ? undefined : vehicleId,
@@ -82,7 +86,7 @@ export function TripsView() {
   async function exportCsv() {
     setExporting(true);
     try {
-      const blob = await api.exportTrips({ ...filters, ...scope });
+      const blob = await api.exportTrips({ ...filters, ...(isHttpMode ? { vehicleId: scope.vehicleId } : scope) });
       downloadBlob(blob, 'trips.csv');
     } catch (error) {
       toast.error(getErrorMessage(error, 'Could not export trips.'));
@@ -109,14 +113,14 @@ export function TripsView() {
           <section aria-label="Trip summary" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             <KpiCard label="Trips" value={formatInteger(stats.totalTrips)} icon={Route} tone="blue" />
             <KpiCard label="Distance" value={formatKm(stats.totalDistanceKm)} icon={Gauge} tone="mint" />
-            <KpiCard label="Toll cost" value={formatCurrency(stats.totalTollCost)} icon={Wallet} tone="lavender" />
-            <KpiCard label="Flagged" value={formatInteger(stats.flaggedTrips)} hint="Needs review" icon={Flag} tone="pink" />
+            <KpiCard label="Toll cost" value={formatCurrency(stats.totalTollCost, stats.currency, stats.costs)} icon={Wallet} tone="lavender" />
+            <KpiCard label={isHttpMode ? "Failed" : "Flagged"} value={formatInteger(stats.flaggedTrips)} hint="Needs review" icon={Flag} tone="pink" />
           </section>
         )}
       </DataState>
 
       <div className="flex flex-wrap items-center gap-3">
-        <SearchField label="Search trips" placeholder="Search origin or destination" value={search} onChange={changeFilter(setSearch)} />
+        <SearchField label="Search trips" placeholder={isHttpMode ? "Search trip or vehicle ID" : "Search origin or destination"} value={search} onChange={changeFilter(setSearch)} />
         <label htmlFor="trip-vehicle" className="sr-only">
           Vehicle
         </label>
@@ -148,7 +152,10 @@ export function TripsView() {
       <DataState data={trips.data} error={trips.error} onRetry={() => void trips.mutate()} rows={8} loadingLabel="Loading trips">
         {(result) =>
           result.items.length === 0 ? (
-            <EmptyState title="No trips match these filters" description="Try another period, vehicle, or status." />
+            <>
+              <EmptyState title="No trips on this page" description="Try another period, vehicle, or status." />
+              {result.page > 1 && <Pagination page={result.page} pageCount={result.pageCount} total={result.total} onPageChange={setPage} />}
+            </>
           ) : (
             <>
               <div className="overflow-x-auto rounded-xl border border-border bg-card surface-card">
@@ -180,8 +187,8 @@ export function TripsView() {
                         </TableCell>
                         <TableCell className="whitespace-nowrap">{formatKm(trip.distanceKm)}</TableCell>
                         <TableCell className="whitespace-nowrap">{formatDuration(trip.durationMinutes)}</TableCell>
-                        <TableCell className="text-right tabular-nums">{trip.tollCount}</TableCell>
-                        <TableCell className="text-right font-medium tabular-nums">{formatCurrency(trip.tollCost)}</TableCell>
+                        <TableCell className="text-right tabular-nums">{formatInteger(trip.tollCount)}</TableCell>
+                        <TableCell className="text-right font-medium tabular-nums">{formatCurrency(trip.tollCost, trip.currency, trip.costs)}</TableCell>
                         <TableCell>
                           <StatusBadge tone={QUALITY_TONE[trip.gpsQuality]}>
                             {trip.gpsQuality.charAt(0).toUpperCase() + trip.gpsQuality.slice(1)}

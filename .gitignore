@@ -30,6 +30,9 @@ coverage/
 
 # Local datasets (do not push large/private files)
 data/
+!/frontend/data/
+/frontend/data/*
+!/frontend/data/mock-data.ts
 *.parquet
 *.csv
 *.jsonl

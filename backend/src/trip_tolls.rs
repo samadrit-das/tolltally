@@ -108,6 +108,18 @@ fn event_time(object: &Value) -> Option<bson::DateTime> {
     .or_else(|| time(&object["arrival"]["time"]))
 }
 
+fn price(value: &Value) -> Option<f64> {
+    let amount = match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
+        Value::Object(object) => ["value", "amount"]
+            .into_iter()
+            .find_map(|key| object.get(key).and_then(price)),
+        _ => None,
+    }?;
+    (amount.is_finite() && amount >= 0.0).then_some(amount)
+}
+
 fn charge(event: &Value) -> Option<(f64, &'static str)> {
     [
         "tagCost",
@@ -116,14 +128,11 @@ fn charge(event: &Value) -> Option<(f64, &'static str)> {
         "licensePlateCost",
         "prepaidCardCost",
         "cost",
+        "tagSecCost",
+        "creditCardCost",
     ]
     .into_iter()
-    .find_map(|key| {
-        let number = event[key]
-            .as_f64()
-            .or_else(|| event[key].as_str()?.parse().ok())?;
-        (number.is_finite() && number >= 0.0).then_some((number, key))
-    })
+    .find_map(|key| price(&event[key]).map(|amount| (amount, key)))
 }
 
 struct Normalized {
@@ -164,11 +173,16 @@ fn normalize(body: &Value, trip: &Document, hash: &str) -> Result<Normalized, Fa
     let mut totals = BTreeMap::<String, (f64, i64)>::new();
     let mut records = Vec::new();
     for (index, event) in events.iter().enumerate() {
-        let (charge, basis) =
-            charge(event).ok_or_else(|| invalid("A toll event has no usable charge"))?;
+        let (charge, basis) = charge(event).ok_or_else(|| {
+            Failure::new(
+                "INVALID_UPSTREAM_RESPONSE",
+                format!("Toll event {} has no usable charge", index + 1),
+            )
+        })?;
         let currency = event["currency"]
             .as_str()
             .filter(|currency| !currency.is_empty())
+            .or_else(|| event[basis]["currency"].as_str().filter(|s| !s.is_empty()))
             .or(route_currency)
             .ok_or_else(|| invalid("A toll event has no currency"))?
             .to_uppercase();
@@ -566,15 +580,48 @@ mod tests {
     fn missing_tolls_and_unpriced_events_fail_explicitly() {
         let trip = doc! {"trip_id": "one", "vehicle_id": "19"};
         assert!(normalize(&json!({"route":{}}), &trip, "hash").is_err());
-        assert!(normalize(
-            &json!({"route":{"tolls":[{"type":"barrier"}]}}),
+        let error = normalize(
+            &json!({"summary":{"currency":"USD"},"route":{
+                "costs":{"tag":5.0},
+                "tolls":[{"tagCost":5.0},{"type":"barrier","tagCost":false,"cashCost":{"amount":-1}}]
+            }}),
             &trip,
-            "hash"
+            "hash",
         )
-        .is_err());
+        .err()
+        .unwrap();
+        assert_eq!(error.code, "INVALID_UPSTREAM_RESPONSE");
+        assert_eq!(error.message, "Toll event 2 has no usable charge");
         let result = normalize(&json!({"route":{"hasTolls":false}}), &trip, "hash").unwrap();
         assert!(result.events.is_empty());
         assert_eq!(result.totals.get_f64("toll_cost").unwrap(), 0.0);
+    }
+
+    #[test]
+    fn accepts_wrapped_amounts_and_additional_payment_rates() {
+        let trip = doc! {"trip_id": "one", "vehicle_id": "19"};
+        let result = normalize(
+            &json!({"route":{"currency":"USD","tolls":[
+                {"tagCost":{"value":null,"amount":" 2.50 ","currency":"USD"},"cashCost":10},
+                {"tagCost":false,"tagSecCost":1.5},
+                {"creditCardCost":{"value":3.0}},
+                {"cashCost":{"value":0},"licensePlateCost":4.0}
+            ]}}),
+            &trip,
+            "hash",
+        )
+        .unwrap();
+        assert_eq!(result.totals.get_f64("toll_cost").unwrap(), 7.0);
+        for (event, (amount, basis)) in result.events.iter().zip([
+            (2.5, "tagCost"),
+            (1.5, "tagSecCost"),
+            (3.0, "creditCardCost"),
+            (0.0, "cashCost"),
+        ]) {
+            assert_eq!(event.get_f64("charge").unwrap(), amount);
+            assert_eq!(event.get_str("charge_basis").unwrap(), basis);
+        }
+        assert_eq!(result.events.len(), 4);
     }
 
     #[test]

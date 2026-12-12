@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
+import { formatCurrency } from '@/lib/format';
 import type { Map as LeafletMap } from 'leaflet';
 import type { GpsGap, GpsPoint, TollTransaction } from '@/types';
 
@@ -65,8 +66,11 @@ export function TripRouteMap({ route, gaps, tolls }: TripRouteMapProps) {
         .addTo(map);
 
       for (const toll of tolls) {
+        if (toll.lat === null || toll.lng === null) continue;
+        const tooltip = document.createElement('span');
+        tooltip.textContent = `${toll.facilityName} · ${formatCurrency(toll.calculatedToll, toll.currency)}`;
         L.circleMarker([toll.lat, toll.lng], { radius: 6, color: '#8a4410', fillColor: '#ef9d62', fillOpacity: 1 })
-          .bindTooltip(`${toll.facilityName} · $${toll.calculatedToll.toFixed(2)}`)
+          .bindTooltip(tooltip)
           .addTo(map);
         bounds.extend([toll.lat, toll.lng]);
       }

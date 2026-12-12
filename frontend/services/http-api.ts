@@ -1,96 +1,417 @@
-import type { ImportResult } from '@/types';
+import { HIGH_COST_TOLL_USD } from '@/lib/constants';
+import { bucketStartKey, enumerateBucketKeys, toDateKey } from '@/lib/dates';
+import { matchesSearch, groupBy, totalCosts, tollCosts, tripCosts, pageRows, sortRows } from './http-analytics';
+import type { DateFilters, FacilityActivity, ImportResult, TollFilters, TripFilters, TrendFilters } from '@/types';
 import type { TollTallyAPI } from './contract';
+import {
+  mapGpsHealth, mapImport, mapPage, mapToll, mapTrip, mapTripDetail, mapVehicle,
+  type ApiImport, type ApiPage, type ApiSummary, type ApiToll, type ApiTrip, type ApiVehicle,
+} from './http-models';
 
-const BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? '/api';
-
+const BASE_URL = (process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:8080/api').replace(/\/+$/, '');
+type Scope = DateFilters & { vehicleId?: string };
+type ImportKind = 'vehicles' | 'gps';
 type QueryValue = string | number | boolean | null | undefined;
 
-function toQuery(params: object): string {
-  const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(params) as [string, QueryValue][]) {
-    if (value === undefined || value === null || value === '' || value === 'all') continue;
-    search.set(key, String(value));
+function pathWithQuery(path: string, params: Record<string, QueryValue>): string {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') query.set(key, String(value));
   }
-  const text = search.toString();
-  return text ? `?${text}` : '';
+  return query.size ? `${path}?${query}` : path;
+}
+
+function scopeQuery({ from, to, vehicleId }: Scope) {
+  return { from, to, vehicle: vehicleId === 'all' ? undefined : vehicleId };
+}
+
+async function response(path: string, init?: RequestInit): Promise<Response> {
+  const result = await fetch(`${BASE_URL}${path}`, { cache: 'no-store', ...init });
+  if (!result.ok) {
+    const body = await result.json().catch(() => null);
+    throw new Error(body?.error?.message ?? `Request failed (HTTP ${result.status}).`);
+  }
+  return result;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${BASE_URL}${path}`, { headers: { Accept: 'application/json' }, ...init });
-  if (!response.ok) throw new Error(`Request failed with status ${response.status}.`);
-  return (await response.json()) as T;
+  return (await response(path, init)).json() as Promise<T>;
 }
 
-async function requestBlob(path: string): Promise<Blob> {
-  const response = await fetch(`${BASE_URL}${path}`);
-  if (!response.ok) throw new Error(`Export failed with status ${response.status}.`);
-  return response.blob();
+function post<T>(path: string, body: unknown): Promise<T> {
+  return request(path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
 }
 
-function jsonBody(method: string, body: unknown): RequestInit {
-  return {
-    method,
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify(body),
-  };
-}
-
-function upload(path: string, file: File): Promise<ImportResult> {
+function upload(kind: ImportKind, file: File): Promise<ImportResult> {
   const body = new FormData();
   body.append('file', file);
-  return request<ImportResult>(path, { method: 'POST', body });
+  return request<ApiImport>(`/import/upload/${kind}`, { method: 'POST', body })
+    .then((report) => ({ job: mapImport(report, file.size) }));
 }
 
-/** Methods without a confirmed backend endpoint fail loudly instead of guessing a route. */
-function unconfirmed(method: string): never {
-  throw new Error(`${method} has no confirmed backend endpoint yet.`);
+// Share reads issued concurrently by dashboard widgets. Later refreshes read the server again.
+const pendingReads = new Map<string, Promise<unknown>>();
+
+function sharedRead<T>(key: string, load: () => Promise<T>): Promise<T> {
+  const pending = pendingReads.get(key);
+  if (pending) return pending as Promise<T>;
+  const read = load().finally(() => pendingReads.delete(key));
+  pendingReads.set(key, read);
+  return read;
+}
+
+async function allPages<T>(path: string, query: Record<string, QueryValue>): Promise<T[]> {
+  return sharedRead(pathWithQuery(path, query), async () => {
+    const readPage = (page: number) => request<ApiPage<T>>(pathWithQuery(path, { ...query, page, limit: 200 }));
+    const first = await readPage(1);
+    const rows = [...first.items];
+    for (let page = 2; page <= Math.ceil(first.total / first.limit); page++) {
+      rows.push(...(await readPage(page)).items);
+    }
+    return rows;
+  });
+}
+
+const idPath = (id: string) => encodeURIComponent(id);
+const readSummary = (scope: Scope) => {
+  const path = pathWithQuery('/summary', scopeQuery(scope));
+  return sharedRead(path, () => request<ApiSummary>(path));
+};
+const readVehicles = (scope: Scope) => {
+  const path = pathWithQuery('/vehicles', scopeQuery(scope));
+  return sharedRead(path, () => request<ApiVehicle[]>(path));
+};
+const readTrips = (scope: Scope) => allPages<ApiTrip>('/trips', scopeQuery(scope));
+const readTolls = (scope: Scope) => allPages<ApiToll>('/tolls', scopeQuery(scope));
+
+export async function getVehicleConfiguration() {
+  return (await readVehicles({})).map((row) => mapVehicle(row, []));
+}
+
+function matchesToll(row: ReturnType<typeof mapToll>, filters: TollFilters) {
+  return (!filters.tripId || row.tripId === filters.tripId) &&
+    (!filters.road || filters.road === 'all' || row.road === filters.road) &&
+    (!filters.tollType || filters.tollType === 'all' || row.tollType === filters.tollType) &&
+    (!filters.detection || filters.detection === 'all' || row.detection === filters.detection) &&
+    (!filters.status || filters.status === 'all' || row.status === filters.status) &&
+    matchesSearch(filters.search, row.facilityName, row.road, row.vehicleId, row.id);
+}
+
+function matchesTrip(row: ReturnType<typeof mapTrip>, filters: TripFilters) {
+  return (!filters.status || filters.status === 'all' || row.status === filters.status) &&
+    (filters.minCost === undefined || (row.tollCost !== null && row.tollCost >= filters.minCost)) &&
+    (filters.maxCost === undefined || (row.tollCost !== null && row.tollCost <= filters.maxCost)) &&
+    matchesSearch(filters.search, row.id, row.vehicleId, row.originName, row.destinationName);
+}
+
+async function getVehicles(scope: Scope) {
+  const [vehicles, trips] = await Promise.all([readVehicles(scope), readTrips(scope)]);
+  const byVehicle = groupBy(trips.map(mapTrip), (trip) => trip.vehicleId);
+  return vehicles.map((vehicle) => mapVehicle(vehicle, byVehicle.get(vehicle.vehicle_id) ?? []));
+}
+
+async function trends(filters: TrendFilters) {
+  const scope = { from: filters.from, to: filters.to, vehicleId: filters.vehicleId };
+  const [summary, tripRows] = await Promise.all([readSummary(scope), readTrips(scope)]);
+  const granularity = filters.granularity ?? 'day';
+  const trips = tripRows.map(mapTrip).filter((trip) => trip.startTime);
+  const buckets = groupBy(trips, (trip) => bucketStartKey(toDateKey(trip.startTime), granularity));
+  const dates = [...buckets.keys()].sort();
+  const from = filters.from ?? dates[0];
+  const to = filters.to ?? dates.at(-1);
+  if (!from || !to) return [];
+  const costs = groupBy(summary.daily_cost_trend, (row) => bucketStartKey(row.date, granularity));
+  const currencies = [...new Set(summary.daily_cost_trend.map((row) => row.currency))];
+  return enumerateBucketKeys(from, to, granularity).flatMap((bucket) => {
+    const rows = buckets.get(bucket) ?? [];
+    const bucketCosts = totalCosts(costs.get(bucket) ?? []).costs;
+    return (currencies.length ? currencies : [undefined]).map((currency) => ({
+      bucket, currency, tripCount: rows.length,
+      tollCount: rows.reduce((sum, trip) => sum + (trip.tollCount ?? 0), 0),
+      tollExpense: bucketCosts.find((row) => row.currency === currency)?.cost ?? 0,
+    }));
+  });
+}
+
+async function expensiveRoads(scope: Scope) {
+  const tolls = (await readTolls(scope)).map(mapToll);
+  return [...groupBy(tolls, (toll) => toll.currency)].flatMap(([currency, rows]) => {
+    const spend = tollCosts(rows).total ?? 0;
+    return [...groupBy(rows, (row) => row.road)].map(([road, crossings]) => {
+      const cost = tollCosts(crossings).total ?? 0;
+      return {
+        road, currency, totalCost: cost, crossings: crossings.length, averageCost: cost / crossings.length,
+        shareOfSpend: spend ? (cost / spend) * 100 : 0,
+        facilities: [...new Set(crossings.map((row) => row.facilityName))],
+      };
+    }).sort((a, b) => b.totalCost - a.totalCost);
+  });
+}
+
+async function unsupported(): Promise<never> {
+  throw new Error('This action is only available with demo data.');
 }
 
 export const httpApi: TollTallyAPI = {
-  getSummary: (filters) => request(`/summary${toQuery(filters)}`),
-  getTollTrends: (filters) => request(`/analytics/toll-trends${toQuery(filters)}`),
-  getTollFrequency: (filters) => request(`/analytics/toll-frequency${toQuery(filters)}`),
-  getExpenseDistribution: () => unconfirmed('getExpenseDistribution'),
-  getVehicleRanking: () => unconfirmed('getVehicleRanking'),
-  getFacilityActivity: () => unconfirmed('getFacilityActivity'),
-  getHourlyCosts: () => unconfirmed('getHourlyCosts'),
-
-  getVehicles: (filters = {}) => request(`/vehicles${toQuery(filters)}`),
-  getVehicle: (id, filters = {}) => request(`/vehicles/${encodeURIComponent(id)}${toQuery(filters)}`),
-  createVehicle: (data) => request(`/vehicles`, jsonBody('POST', data)),
-  updateVehicle: (id, data) => request(`/vehicles/${encodeURIComponent(id)}`, jsonBody('PUT', data)),
-  setVehicleStatus: () => unconfirmed('setVehicleStatus'),
-  deleteVehicle: async (id) => {
-    const response = await fetch(`${BASE_URL}/vehicles/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (!response.ok) throw new Error(`Delete failed with status ${response.status}.`);
+  async getSummary(scope) {
+    const [summary, trips, tolls, vehicles] = await Promise.all([
+      readSummary(scope), readTrips(scope), readTolls(scope), readVehicles(scope),
+    ]);
+    const active = vehicles.filter((vehicle) => !scope.from && !scope.to || vehicle.trip_count > 0);
+    return {
+      totalVehicles: summary.total_vehicles,
+      activeVehicles: active.every((vehicle) => vehicle.active !== undefined) ? active.filter((vehicle) => vehicle.active).length : null,
+      totalTrips: summary.total_trips, totalTolls: summary.total_tolls, totalTollExpense: summary.total_toll_cost,
+      currency: summary.currency, costs: summary.totals_by_currency,
+      highCostTolls: tolls.filter((toll) => toll.currency === 'USD' && toll.charge >= HIGH_COST_TOLL_USD).length,
+      averageTollPerTrip: summary.total_trips && summary.total_toll_cost !== null ? summary.total_toll_cost / summary.total_trips : summary.total_toll_cost,
+      flaggedTrips: trips.filter((trip) => trip.status === 'failed').length,
+    };
+  },
+  getTollTrends: trends,
+  async getTollFrequency(scope) {
+    const tolls = await readTolls(scope);
+    const grouped = groupBy(tolls.filter((row) => row.date || row.timestamp), (row) => row.date ?? toDateKey(row.timestamp!));
+    return [...grouped].sort(([a], [b]) => a.localeCompare(b)).map(([date, rows]) => ({ date, tollCount: rows.length }));
+  },
+  async getExpenseDistribution(scope) {
+    const [vehicles, tolls] = await Promise.all([readVehicles(scope), readTolls(scope)]);
+    const axlesByVehicle = new Map(vehicles.map((vehicle) => [vehicle.vehicle_id, vehicle.axle_count]));
+    return [...groupBy(tolls, (toll) => toll.currency)].flatMap(([currency, rows]) =>
+      [...groupBy(rows, (row) => axlesByVehicle.get(row.vehicle_id) ?? null)].map(([axles, group]) => ({
+        axles, currency, label: axles === null ? 'Unknown axles' : `${axles} axles`,
+        tollCount: group.length, tollExpense: tollCosts(group.map(mapToll)).total ?? 0,
+      })),
+    );
+  },
+  async getVehicleRanking(scope) {
+    const [summary, vehicles] = await Promise.all([readSummary(scope), readVehicles(scope)]);
+    const byId = new Map(vehicles.map((row) => [row.vehicle_id, row]));
+    return [...groupBy(summary.cost_by_vehicle, (row) => row.currency)].flatMap(([currency, rows]) =>
+      rows.sort((a, b) => b.cost - a.cost).slice(0, scope.limit ?? 8).map((row) => {
+        const vehicle = byId.get(row.vehicle_id);
+        return {
+          vehicleId: row.vehicle_id, name: vehicle?.name ?? vehicle?.vehicle_name ?? row.vehicle_id,
+          trips: vehicle?.trip_count ?? 0, tollExpense: row.cost, currency,
+        };
+      }),
+    );
+  },
+  async getFacilityActivity(scope) {
+    const facilities: FacilityActivity[] = [];
+    for (const [facilityId, rows] of groupBy((await readTolls(scope)).map(mapToll), (row) => row.facilityId)) {
+      const row = rows.find((item) => item.lat !== null && item.lng !== null);
+      if (row?.lat != null && row.lng != null) {
+        facilities.push({
+          facilityId, name: row.facilityName, road: row.road, lat: row.lat, lng: row.lng,
+          tollCount: rows.length, tollExpense: tollCosts(rows).total ?? 0,
+        });
+      }
+    }
+    return facilities;
+  },
+  async getHourlyCosts(scope) {
+    const tolls = (await readTolls(scope)).map(mapToll);
+    const byHour = groupBy(tolls.filter((row) => row.timestamp), (row) => new Date(row.timestamp!).getUTCHours());
+    return Array.from({ length: 24 }, (_, hour) => {
+      const rows = byHour.get(hour) ?? [];
+      const costs = tollCosts(rows);
+      return { hour, tollCount: rows.length, totalCost: costs.total ?? 0, costs: costs.costs };
+    });
   },
 
-  getTrips: (filters = {}) => request(`/trips${toQuery(filters)}`),
-  getTripSummary: () => unconfirmed('getTripSummary'),
-  getTrip: (id) => request(`/trips/${encodeURIComponent(id)}`),
-  getFlaggedTrips: (filters = {}) => request(`/trips/flagged${toQuery(filters)}`),
-  resolveFlaggedTrip: () => unconfirmed('resolveFlaggedTrip'),
+  async getVehicles(filters = {}) {
+    const vehicles = await getVehicles(filters);
+    return vehicles.filter((vehicle) => {
+      return matchesSearch(filters.search, vehicle.name, vehicle.id, vehicle.licensePlate, vehicle.vin) &&
+        (!filters.vehicleType || filters.vehicleType === 'all' || vehicle.vehicleType === filters.vehicleType) &&
+        (!filters.status || filters.status === 'all' || vehicle.active === (filters.status === 'active'));
+    });
+  },
+  async getVehicle(id, filters = {}) {
+    const scope = { ...filters, vehicleId: id };
+    const tripPath = `/vehicles/${idPath(id)}/trips`;
+    const [vehicle, rows, trend, topRoads] = await Promise.all([
+      request<ApiVehicle>(pathWithQuery(`/vehicles/${idPath(id)}`, scopeQuery(filters))),
+      allPages<ApiTrip>(tripPath, scopeQuery(filters)), trends(scope), expensiveRoads(scope),
+    ]);
+    const trips = rows.map(mapTrip);
+    return { ...mapVehicle(vehicle, trips), recentTrips: trips.slice(0, 5), trend, topRoads, gpsHealth: mapGpsHealth(vehicle, trips) };
+  },
+  createVehicle: unsupported, updateVehicle: unsupported, setVehicleStatus: unsupported, deleteVehicle: unsupported,
 
-  getTolls: (filters = {}) => request(`/tolls${toQuery(filters)}`),
-  getTollSummary: () => unconfirmed('getTollSummary'),
-  getToll: (id) => request(`/tolls/${encodeURIComponent(id)}`),
+  async getTrips(filters = {}) {
+    const status = filters.status === 'processing_failed' ? 'failed' : filters.status === 'all' ? undefined : filters.status;
+    const query = { ...scopeQuery(filters), status, sort: filters.sortDir };
+    if (status === 'flagged') return pageRows([], filters);
+    const localFilter = filters.search || filters.minCost !== undefined || filters.maxCost !== undefined || (filters.sortBy && filters.sortBy !== 'startTime');
+    if (localFilter) {
+      const rows = (await allPages<ApiTrip>('/trips', query)).map(mapTrip).filter((row) => matchesTrip(row, filters));
+      return pageRows(sortRows(rows, filters.sortBy ?? 'startTime', filters.sortDir), filters);
+    }
+    return mapPage(await request<ApiPage<ApiTrip>>(pathWithQuery('/trips', {
+      ...query, page: filters.page, limit: filters.pageSize,
+    })), mapTrip);
+  },
+  async getTripSummary(scope = {}) {
+    const [summary, rows] = await Promise.all([readSummary(scope), readTrips(scope)]);
+    return {
+      totalTrips: summary.total_trips, totalDistanceKm: rows.reduce((sum, row) => sum + (row.distance_km ?? 0), 0),
+      totalTollCost: summary.total_toll_cost, currency: summary.currency, costs: summary.totals_by_currency,
+      flaggedTrips: rows.filter((row) => row.status === 'failed').length,
+    };
+  },
+  getTrip: (id) => request<ApiTrip>(`/trips/${idPath(id)}`).then(mapTripDetail),
+  async getFlaggedTrips(scope = {}) {
+    return (await httpApi.getTrips({ ...scope, status: 'processing_failed', pageSize: 5 })).items;
+  },
+  resolveFlaggedTrip: unsupported,
 
-  getImportStatus: () => request('/imports'),
-  importVehicles: (file) => upload('/imports/vehicles', file),
-  importGps: (file) => upload('/imports/gps', file),
-  processTrips: () => request('/processing/trips', { method: 'POST' }),
-  processTolls: () => request('/processing/tolls', { method: 'POST' }),
+  async getTolls(filters = {}) {
+    const localFilter = filters.tripId || (filters.road && filters.road !== 'all') || filters.search ||
+      (filters.tollType && filters.tollType !== 'all') || (filters.status && filters.status !== 'all') ||
+      (filters.detection && filters.detection !== 'all') || filters.sortBy === 'calculatedToll';
+    if (localFilter) {
+      const rows = (await readTolls(filters)).map(mapToll).filter((row) => matchesToll(row, filters));
+      return pageRows(sortRows(rows, filters.sortBy ?? 'timestamp', filters.sortDir), filters);
+    }
+    return mapPage(await request<ApiPage<ApiToll>>(pathWithQuery('/tolls', {
+      ...scopeQuery(filters), page: filters.page, limit: filters.pageSize, sort: filters.sortDir,
+    })), mapToll);
+  },
+  async getTollSummary(filters = {}) {
+    const tolls = (await readTolls(filters)).map(mapToll).filter((row) => matchesToll(row, filters));
+    const { total, currency, costs } = tollCosts(tolls);
+    return {
+      totalTolls: tolls.length, totalTollExpense: total, currency, costs,
+      averageToll: total === null ? null : tolls.length ? total / tolls.length : 0,
+      highestToll: total === null ? null : tolls.reduce((highest, row) => Math.max(highest, row.calculatedToll), 0),
+      gpsTolls: tolls.filter((row) => row.detection === 'GPS').length,
+      uncertainTolls: tolls.filter((row) => row.status === 'uncertain').length,
+      barrierTolls: tolls.filter((row) => row.tollType === 'barrier').length,
+      ticketTolls: tolls.filter((row) => row.tollType === 'ticket').length,
+    };
+  },
+  getToll: (id) => request<ApiToll>(`/tolls/${idPath(id)}`).then(mapToll),
 
-  getExpensiveRoads: (filters) => request(`/intelligence/expensive-roads${toQuery(filters)}`),
-  getGpsHealth: (filters = {}) => request(`/intelligence/gps-health${toQuery(filters)}`),
-  getCostPerKm: (filters = {}) => request(`/intelligence/cost-per-km${toQuery(filters)}`),
-  getRecurringRoutes: (filters = {}) => request(`/intelligence/recurring-routes${toQuery(filters)}`),
-  getSavingsOpportunities: (filters = {}) => request(`/intelligence/savings${toQuery(filters)}`),
+  getImportStatus: () => allPages<ApiImport>('/import/reports', { sort: 'desc' }).then((rows) => rows.map((row) => mapImport(row))),
+  importVehicles: (file) => upload('vehicles', file),
+  importGps: (file) => upload('gps', file),
+  processTrips: unsupported, processTolls: unsupported,
 
-  getDailyVehicleSummary: () => unconfirmed('getDailyVehicleSummary'),
-  exportTrips: (filters = {}) => requestBlob(`/exports/trips${toQuery(filters)}`),
-  exportTolls: (filters = {}) => requestBlob(`/exports/tolls${toQuery(filters)}`),
-  exportDailySummary: (filters = {}) => requestBlob(`/exports/daily-summary${toQuery(filters)}`),
+  getExpensiveRoads: expensiveRoads,
+  async getGpsHealth(scope = {}) {
+    const [vehicles, trips] = await Promise.all([readVehicles(scope), readTrips(scope)]);
+    const byVehicle = groupBy(trips.map(mapTrip), (trip) => trip.vehicleId);
+    return vehicles.map((vehicle) => mapGpsHealth(vehicle, byVehicle.get(vehicle.vehicle_id) ?? []));
+  },
+  async getCostPerKm(scope = {}) {
+    return (await getVehicles(scope)).filter((vehicle) => vehicle.totalDistanceKm > 0).map((vehicle) => ({
+      vehicleId: vehicle.id, name: vehicle.name, distanceKm: vehicle.totalDistanceKm, tollExpense: vehicle.tollExpense,
+      costPerKm: vehicle.costPerKm, costs: vehicle.costs, currency: vehicle.currency, trips: vehicle.totalTrips,
+    }));
+  },
+  getRecurringRoutes: unsupported, getSavingsOpportunities: unsupported,
 
-  resetDemoData: () => unconfirmed('resetDemoData'),
+  async getDailyVehicleSummary(scope) {
+    const rows = (await readTrips(scope)).map(mapTrip).filter((trip) => trip.startTime && trip.status === 'completed');
+    const entries = rows.flatMap((trip) => {
+      const costs = tripCosts(trip);
+      return (costs.length ? costs : [{ currency: null, cost: 0, toll_count: 0 }]).map((cost) => ({
+        vehicleId: trip.vehicleId, date: toDateKey(trip.startTime),
+        currency: cost.currency, cost: cost.cost, tollCount: cost.toll_count ?? (trip.currency === cost.currency ? trip.tollCount ?? 0 : 0),
+      }));
+    });
+    const groups = groupBy(entries, (row) => JSON.stringify([row.vehicleId, row.date, row.currency]));
+    return [...groups.values()].map((group) => ({
+      vehicleId: group[0].vehicleId, date: group[0].date, currency: group[0].currency,
+      trips: group.length, tollCount: group.reduce((sum, row) => sum + row.tollCount, 0),
+      totalCost: group.reduce((sum, row) => sum + row.cost, 0),
+    })).sort((a, b) => a.vehicleId.localeCompare(b.vehicleId) || a.date.localeCompare(b.date) ||
+      (a.currency ?? '').localeCompare(b.currency ?? ''));
+  },
+  exportTrips: (scope = {}) => response(pathWithQuery('/exports/trips', scopeQuery(scope))).then((result) => result.blob()),
+  exportTolls: (scope = {}) => response(pathWithQuery('/exports/tolls', scopeQuery(scope))).then((result) => result.blob()),
+  exportDailySummary: (scope = {}) => response(pathWithQuery('/exports/daily-summary', scopeQuery(scope))).then((result) => result.blob()),
+
+  resetDemoData: unsupported,
+};
+
+export interface ProcessingStatus {
+  vehicles_processed: number;
+  trips_detected: number;
+  completed_trips: number;
+  pending_trips: number;
+  failed_trips: number;
+  last_processed_at: string | null;
+}
+
+export interface DetectionOptions {
+  vehicles: string;
+  date?: string;
+  min_trip_km?: number;
+  protected_intervals?: Array<{ vehicle_id: string; start: string; end: string }>;
+}
+
+export interface CalculationOptions {
+  vehicles: string;
+  date?: string;
+  max_calls?: number;
+}
+
+interface DetectionResult {
+  total_trips_detected: number;
+  total_trips_saved: number;
+  vehicles: Array<{ vehicle_id: string; status: string; trips_detected: number; trips_saved: number; details?: string; trip_ids?: string[] }>;
+}
+
+interface CalculationResult {
+  api_calls: number;
+  results: Array<{
+    trip_id?: string; vehicle_id?: string; date?: string; status: string; cached?: boolean; toll_count?: number;
+    details?: string; error?: { code: string; message: string };
+  }>;
+}
+
+export interface StrategySummary {
+  status: string;
+  segments: number;
+  successful_segments: number;
+  failed_segments: number;
+  toll_count: number | null;
+  toll_cost: number | null;
+  currency: string | null;
+  errors?: Array<{ segment: number; error: string }>;
+}
+
+export interface Day3Analysis {
+  vehicle_id: string;
+  date: string;
+  cached: boolean;
+  detected_trips: number;
+  day2_source: string;
+  api_calls: number;
+  modes: Record<'whole_day' | 'day2' | 'thirty_min', { summary: StrategySummary; segments: unknown[] }>;
+  daily_comparison: Record<'day2_minus_whole_day' | 'thirty_min_minus_whole_day', {
+    status: string; toll_count_difference: number | null; toll_cost_difference: number | null;
+  }>;
+  reasons?: string[];
+  quality?: unknown;
+  ticket_evidence?: unknown;
+  comparison?: unknown;
+  dashboard_comparison?: unknown;
+  disclaimer?: string;
+}
+
+export const backendOperations = {
+  importServerFile: (kind: ImportKind, data: { file_path: string; batch_size?: number; vehicle_id?: string }) =>
+    post<ApiImport>(`/import/${kind}`, data).then((report): ImportResult => ({ job: mapImport(report) })),
+  getProcessingStatus: () => request<ProcessingStatus>('/processing/status'),
+  detectTrips: (data: DetectionOptions) => post<DetectionResult>('/trips/detect', data),
+  calculateTolls: (data: CalculationOptions) => post<CalculationResult>('/tolls/process', data),
+  calculateLegacy: (data: CalculationOptions) => post<CalculationResult>('/tollguru/calculate', data),
+  analyze: (vehicle: string, date?: string, retry?: boolean) =>
+    request<Day3Analysis>(pathWithQuery('/day3/analyze', { vehicle, date, retry: retry || undefined })),
 };

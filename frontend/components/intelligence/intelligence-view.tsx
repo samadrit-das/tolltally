@@ -6,13 +6,15 @@ import { CostDriversTab } from './cost-drivers-tab';
 import { EfficiencyTab } from './efficiency-tab';
 import { GpsHealthTab } from './gps-health-tab';
 import { RouteOpportunitiesTab } from './route-opportunities-tab';
+import { Day3AnalysisTab } from './day3-analysis-tab';
+import { isHttpMode } from '@/services/api';
 
 export function IntelligenceView() {
   return (
     <div className="space-y-6">
       <PageHeader
         title="Toll Intelligence"
-        description="Cost drivers, GPS health, unit efficiency, and estimated savings from recurring routes. Savings are estimates, not guaranteed reductions."
+        description={isHttpMode ? 'Compare route strategies and explore toll costs, GPS health, and unit efficiency.' : 'Cost drivers, GPS health, unit efficiency, and estimated savings from recurring routes.'}
       />
 
       <Tabs defaultValue="cost-drivers" className="space-y-6">
@@ -20,7 +22,7 @@ export function IntelligenceView() {
           <TabsTrigger value="cost-drivers">Cost drivers</TabsTrigger>
           <TabsTrigger value="gps-health">GPS health</TabsTrigger>
           <TabsTrigger value="efficiency">Cost per km</TabsTrigger>
-          <TabsTrigger value="opportunities">Route opportunities</TabsTrigger>
+          <TabsTrigger value="opportunities">{isHttpMode ? 'Route strategy analysis' : 'Route opportunities'}</TabsTrigger>
         </TabsList>
         <TabsContent value="cost-drivers">
           <CostDriversTab />
@@ -32,7 +34,7 @@ export function IntelligenceView() {
           <EfficiencyTab />
         </TabsContent>
         <TabsContent value="opportunities">
-          <RouteOpportunitiesTab />
+          {isHttpMode ? <Day3AnalysisTab /> : <RouteOpportunitiesTab />}
         </TabsContent>
       </Tabs>
     </div>

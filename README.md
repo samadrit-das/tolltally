@@ -10,9 +10,23 @@ Prerequisites are Docker Desktop or Docker Engine with the Compose plugin and, f
 docker compose up --build
 ```
 
-The API listens on `http://127.0.0.1:8080`. MongoDB is published on loopback port 27017 and uses the named `mongo_data` volume. Put input files in `data/`. Inside the backend container they are under `/data`. The existing Next.js app is optional and starts in mock mode with `docker compose --profile frontend up --build`.
+The API listens on `http://127.0.0.1:8080`. MongoDB is published on loopback port 27017 and uses the named `mongo_data` volume. Put input files in `data/`. Inside the backend container they are under `/data`. Run `docker compose --profile frontend up --build` to start the Next.js app with live data at `http://localhost:3000`.
 
 If port 8080 is in use, set `$env:TOLLTALLY_API_PORT = '8081'` before running Compose, then use port 8081 in API URLs.
+
+## Frontend development
+
+From `frontend/`, run the commands below with the backend running.
+
+```powershell
+if (-not (Test-Path .env.local)) { Copy-Item .env.example .env.local }
+npm ci
+npm run dev
+```
+
+`NEXT_PUBLIC_API_BASE_URL` defaults to `http://localhost:8080/api`. Update `.env.local` if the backend uses a different URL. Set `NEXT_PUBLIC_DATA_SOURCE=mock` locally or `TOLLTALLY_FRONTEND_DATA_SOURCE=mock` in Compose to open the demo.
+
+Use **Data Imports** for CSV and Parquet imports, trip detection, and toll processing. **Toll Intelligence** contains the Day 3 route strategy analysis. **Reports** downloads the API's CSV files for the selected dates and vehicle.
 
 ## Host development
 

@@ -46,15 +46,15 @@ export function GpsHealthTab() {
                     <TableRow key={report.vehicleId}>
                       <TableCell className="font-medium">{report.vehicleName}</TableCell>
                       <TableCell>
-                        <StatusBadge tone={report.status === 'healthy' ? 'mint' : SEVERITY_TONE[report.severity]}>
-                          {report.status === 'healthy' ? 'Healthy' : 'Warning'}
+                        <StatusBadge tone={report.status === 'healthy' ? 'mint' : report.status === 'unknown' ? 'blue' : SEVERITY_TONE[report.severity]}>
+                          {report.status === 'healthy' ? 'Healthy' : report.status === 'unknown' ? 'Unknown' : 'Warning'}
                         </StatusBadge>
                       </TableCell>
-                      <TableCell>{report.issueType}</TableCell>
-                      <TableCell className="text-right tabular-nums">{formatInteger(report.gapCount)}</TableCell>
-                      <TableCell className="text-right tabular-nums">{report.maxGapMinutes} min</TableCell>
+                      <TableCell>{report.status === 'unknown' ? '—' : report.issueType}</TableCell>
+                      <TableCell className="text-right tabular-nums">{formatInteger(report.status === 'unknown' ? null : report.gapCount)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{report.status === 'unknown' ? '—' : `${report.maxGapMinutes} min`}</TableCell>
                       <TableCell className="text-right tabular-nums">
-                        {formatInteger(report.invalidPoints)} / {formatInteger(report.duplicatePoints)}
+                        {report.status === 'unknown' ? '—' : `${formatInteger(report.invalidPoints)} / ${formatInteger(report.duplicatePoints)}`}
                       </TableCell>
                       <TableCell className="text-right tabular-nums">{formatInteger(report.affectedTripIds.length)}</TableCell>
                       <TableCell className="max-w-80 whitespace-normal text-muted-foreground">{report.explanation}</TableCell>

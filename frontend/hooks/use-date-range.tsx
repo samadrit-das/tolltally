@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useMemo, useState, type ReactNo
 import { DATA_END } from '@/lib/constants';
 import { shiftDateKey } from '@/lib/dates';
 import { formatDateKey } from '@/lib/format';
+import { isHttpMode } from '@/services/api';
 import type { DateFilters } from '@/types';
 
 export type RangePreset = 'all' | '7d' | '30d' | '60d' | 'custom';
@@ -30,15 +31,16 @@ const DateRangeContext = createContext<DateRangeContextValue | null>(null);
 /** Global reporting window shared by every page that aggregates trips and tolls. */
 export function DateRangeProvider({ children }: { children: ReactNode }) {
   const [preset, setPreset] = useState<RangePreset>('all');
-  const [customFrom, setCustomFrom] = useState(() => shiftDateKey(DATA_END, -29));
-  const [customTo, setCustomTo] = useState(DATA_END);
+  const [end] = useState(() => isHttpMode ? new Date().toISOString().slice(0, 10) : DATA_END);
+  const [customFrom, setCustomFrom] = useState(() => shiftDateKey(end, -29));
+  const [customTo, setCustomTo] = useState(end);
 
   const filters = useMemo<DateFilters>(() => {
     if (preset === 'all') return {};
     if (preset === 'custom') return { from: customFrom, to: customTo };
     const days = RANGE_PRESETS.find((item) => item.value === preset)?.days ?? 30;
-    return { from: shiftDateKey(DATA_END, -(days - 1)), to: DATA_END };
-  }, [preset, customFrom, customTo]);
+    return { from: shiftDateKey(end, -(days - 1)), to: end };
+  }, [preset, customFrom, customTo, end]);
 
   const label = useMemo(() => {
     if (preset === 'custom') return `${formatDateKey(customFrom)} – ${formatDateKey(customTo)}`;

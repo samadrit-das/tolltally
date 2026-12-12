@@ -11,7 +11,7 @@ import { Button } from '@/components/ui/button';
 import { refreshAllData, useTrip } from '@/hooks/use-tolltally';
 import { getErrorMessage } from '@/lib/errors';
 import { formatCurrency, formatDateTime, formatDuration, formatInteger, formatKm, formatTime } from '@/lib/format';
-import { api } from '@/services/api';
+import { api, isHttpMode } from '@/services/api';
 import type { GpsQuality, TripStatus } from '@/types';
 
 const TripRouteMap = dynamic(() => import('@/components/maps/trip-route-map').then((module) => module.TripRouteMap), {
@@ -21,18 +21,21 @@ const TripRouteMap = dynamic(() => import('@/components/maps/trip-route-map').th
 
 const STATUS_LABEL: Record<TripStatus, string> = {
   completed: 'Completed',
+  detected: 'Detected',
   flagged: 'Flagged',
   processing_failed: 'Processing failed',
 };
 
 const STATUS_TONE: Record<TripStatus, Tone> = {
   completed: 'mint',
+  detected: 'blue',
   flagged: 'pink',
   processing_failed: 'peach',
 };
 
 const QUALITY_TONE: Record<GpsQuality, Tone> = {
   good: 'mint',
+  unknown: 'blue',
   fair: 'yellow',
   poor: 'pink',
 };
@@ -66,7 +69,7 @@ export function TripDetailView({ tripId }: { tripId: string }) {
                 <Button variant="outline" nativeButton={false} render={<Link href="/trips" />}>
                   Back to trips
                 </Button>
-                {details.status === 'flagged' ? (
+                {!isHttpMode && details.status === 'flagged' ? (
                   <Button onClick={() => void resolveFlag()} disabled={resolving}>
                     Mark flag resolved
                   </Button>
@@ -87,20 +90,20 @@ export function TripDetailView({ tripId }: { tripId: string }) {
           ) : null}
 
           <section aria-label="Trip metrics" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <KpiCard label="Toll cost" value={formatCurrency(details.tollCost)} icon={Receipt} tone="blue" />
+            <KpiCard label="Toll cost" value={formatCurrency(details.tollCost, details.currency, details.costs)} icon={Receipt} tone="blue" />
             <KpiCard label="Toll crossings" value={formatInteger(details.tollCount)} icon={Route} tone="mint" />
-            <KpiCard label="GPS gaps" value={formatInteger(details.gapCount)} hint={`Longest ${details.maxGapMinutes} min`} icon={Signal} tone="peach" />
-            <KpiCard label="Invalid points" value={formatInteger(details.invalidPoints + details.duplicatePoints)} hint={`${details.duplicatePoints} duplicate`} icon={AlertTriangle} tone="pink" />
+            <KpiCard label="GPS gaps" value={formatInteger(details.gpsQuality === 'unknown' ? null : details.gapCount)} hint={details.gapCount ? `Longest ${details.maxGapMinutes} min` : undefined} icon={Signal} tone="peach" />
+            <KpiCard label="Invalid points" value={formatInteger(details.gpsQuality === 'unknown' ? null : details.invalidPoints + details.duplicatePoints)} hint={details.gpsQuality === 'unknown' ? undefined : `${details.duplicatePoints} duplicate`} icon={AlertTriangle} tone="pink" />
           </section>
 
           <SectionCard title="Route" description="Solid line: recorded GPS. Dashed red: gaps in signal. Orange markers: toll plazas.">
-            <TripRouteMap route={details.route} gaps={details.gaps} tolls={details.tolls} />
+            {details.route.length ? <TripRouteMap route={details.route} gaps={details.gaps} tolls={details.tolls} /> : <EmptyState title="No route geometry available" />}
           </SectionCard>
 
           <div className="grid gap-6 xl:grid-cols-2">
             <SectionCard title="Toll crossings" description="Calculated tolls on this trip.">
               {details.tolls.length === 0 ? (
-                <EmptyState title="No tolls on this trip" />
+                <EmptyState title={details.status === 'detected' ? "Tolls are pending" : details.status === 'processing_failed' ? "Toll processing failed" : "No tolls on this trip"} />
               ) : (
                 <ul className="divide-y divide-border">
                   {details.tolls.map((toll) => (
@@ -111,7 +114,7 @@ export function TripDetailView({ tripId }: { tripId: string }) {
                           {toll.entryName} → {toll.exitName} · {formatTime(toll.timestamp)}
                         </p>
                       </div>
-                      <span className="shrink-0 tabular-nums font-medium">{formatCurrency(toll.calculatedToll)}</span>
+                      <span className="shrink-0 tabular-nums font-medium">{formatCurrency(toll.calculatedToll, toll.currency)}</span>
                     </li>
                   ))}
                 </ul>
@@ -137,7 +140,7 @@ export function TripDetailView({ tripId }: { tripId: string }) {
                   </ul>
                 ) : null}
                 {details.gaps.length === 0 && details.warnings.length === 0 ? (
-                  <p className="text-muted-foreground">No data quality issues were recorded for this trip.</p>
+                  <p className="text-muted-foreground">{details.gpsQuality === 'unknown' ? 'GPS diagnostics are unavailable for this trip.' : 'No additional diagnostics were recorded for this trip.'}</p>
                 ) : null}
               </div>
             </SectionCard>

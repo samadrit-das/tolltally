@@ -11,7 +11,7 @@ import { useDateRange } from '@/hooks/use-date-range';
 import { useVehicleConfig } from '@/hooks/use-tolltally';
 import { downloadBlob } from '@/lib/download';
 import { getErrorMessage } from '@/lib/errors';
-import { api } from '@/services/api';
+import { api, isHttpMode } from '@/services/api';
 
 type ReportKind = 'trips' | 'tolls' | 'daily';
 
@@ -19,20 +19,20 @@ const REPORTS: Array<{ kind: ReportKind; title: string; description: string; fil
   {
     kind: 'trips',
     title: 'Trips',
-    description: 'One row per trip with distance, duration, toll count, cost, GPS quality, and status.',
-    fileName: 'tolltally-trips.csv',
+    description: isHttpMode ? 'Completed trips with start and end times, distance, toll counts, and costs.' : 'One row per trip with distance, duration, toll count, cost, GPS quality, and status.',
+    fileName: isHttpMode ? 'trips.csv' : 'tolltally-trips.csv',
   },
   {
     kind: 'tolls',
     title: 'Toll transactions',
-    description: 'One row per calculated toll with facility, detection source, rate, and amount.',
-    fileName: 'tolltally-tolls.csv',
+    description: isHttpMode ? 'Calculated tolls with facility, entry and exit names, and charges.' : 'One row per calculated toll with facility, detection source, rate, and amount.',
+    fileName: isHttpMode ? 'tolls.csv' : 'tolltally-tolls.csv',
   },
   {
     kind: 'daily',
     title: 'Daily unit summary',
-    description: 'Trips, crossings, distance, and toll expense per unit per day.',
-    fileName: 'tolltally-daily-summary.csv',
+    description: isHttpMode ? 'Trips, crossings, and toll expense per vehicle, UTC day, and currency.' : 'Trips, crossings, distance, and toll expense per unit per day.',
+    fileName: isHttpMode ? 'daily_summary.csv' : 'tolltally-daily-summary.csv',
   },
 ];
 
@@ -65,7 +65,7 @@ export function ReportsView() {
     <div className="space-y-6">
       <PageHeader
         title="Reports"
-        description="Export CSV files for the selected reporting period. Downloads use the same date range and filters as the rest of the app."
+        description="Export CSV files for the selected UTC date range and vehicle."
       />
 
       <div className="flex flex-wrap items-center gap-3">

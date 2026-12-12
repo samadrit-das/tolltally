@@ -2,19 +2,20 @@ export type VehicleType = 'Box Truck' | 'Dump Truck' | 'Flatbed' | 'Tanker' | 'T
 export type AxleCount = 2 | 3 | 4 | 5;
 export type SizeClass = 'Class 6' | 'Class 7' | 'Class 8';
 export type VehicleOrigin = 'seed' | 'csv' | 'manual';
-export type TripStatus = 'completed' | 'flagged' | 'processing_failed';
-export type GpsQuality = 'good' | 'fair' | 'poor';
-export type TollType = 'barrier' | 'ticket' | 'open_road';
+export type TripStatus = 'completed' | 'flagged' | 'processing_failed' | 'detected';
+export type GpsQuality = 'good' | 'fair' | 'poor' | 'unknown';
+export type TollType = 'barrier' | 'ticket' | 'open_road' | 'unknown';
 export type DetectionSource = 'GPS' | 'Transponder';
 export type TollStatus = 'calculated' | 'uncertain';
 export type Severity = 'none' | 'low' | 'medium' | 'high';
 export type RouteConfidence = 'strong' | 'limited' | 'insufficient';
 export type GpsIssueType = 'None' | 'GPS gap' | 'Invalid coordinates' | 'Duplicate points';
 export type ImportKind = 'vehicles' | 'gps' | 'trips' | 'tolls';
-export type ImportState = 'completed' | 'completed_with_warnings' | 'failed';
+export type ImportState = 'processing' | 'completed' | 'completed_with_warnings' | 'partial' | 'failed';
 export type SortDirection = 'asc' | 'desc';
 export type TrendGranularity = 'day' | 'week' | 'month';
-export type Currency = 'USD';
+export type Currency = string;
+export type CurrencyTotal = { currency: Currency; cost: number; toll_count?: number };
 
 export interface Coordinates {
   lat: number;
@@ -67,15 +68,28 @@ export interface VehicleFilters extends DateFilters {
   status?: 'active' | 'inactive' | 'all';
 }
 
-export interface VehicleSummary extends Vehicle {
+interface VehicleStats {
   totalTrips: number;
   totalDistanceKm: number;
   tollCount: number;
-  tollExpense: number;
+  tollExpense: number | null;
+  currency?: Currency | null;
+  costs?: CurrencyTotal[];
   costPerKm: number | null;
   lastTripAt: string | null;
   canDelete: boolean;
 }
+
+interface ImportedVehicle extends Omit<Vehicle, 'origin' | 'vehicleType' | 'axles' | 'sizeClass' | 'lengthFt' | 'active'> {
+  origin: 'backend';
+  vehicleType: string | null;
+  axles: number | null;
+  sizeClass: string | null;
+  lengthFt: number | null;
+  active: boolean | null;
+}
+
+export type VehicleSummary = (Vehicle | ImportedVehicle) & VehicleStats;
 
 export interface GpsPoint extends Coordinates {
   timestamp: string;
@@ -100,9 +114,10 @@ export interface Trip {
   endTime: string;
   durationMinutes: number;
   distanceKm: number;
-  tollCount: number;
-  tollCost: number;
-  currency: Currency;
+  tollCount: number | null;
+  tollCost: number | null;
+  currency: Currency | null;
+  costs?: CurrencyTotal[];
   status: TripStatus;
   gpsQuality: GpsQuality;
   invalidPoints: number;
@@ -128,7 +143,9 @@ export interface TripFilters extends DateFilters, PageParams {
 export interface TripSummary {
   totalTrips: number;
   totalDistanceKm: number;
-  totalTollCost: number;
+  totalTollCost: number | null;
+  currency?: Currency | null;
+  costs?: CurrencyTotal[];
   flaggedTrips: number;
 }
 
@@ -147,16 +164,19 @@ export interface TollTransaction {
   facilityName: string;
   road: string;
   tollType: TollType;
-  detection: DetectionSource;
+  detection: DetectionSource | null;
   entryName: string;
   exitName: string;
-  timestamp: string;
+  timestamp: string | null;
   calculatedToll: number;
   currency: Currency;
   status: TollStatus;
   rates: TollRates;
-  lat: number;
-  lng: number;
+  lat: number | null;
+  lng: number | null;
+  chargeBasis?: string | null;
+  entryTime?: string | null;
+  exitTime?: string | null;
 }
 
 export interface TripDetails extends Trip {
@@ -182,9 +202,11 @@ export interface TollFilters extends DateFilters, PageParams {
 
 export interface TollSummary {
   totalTolls: number;
-  totalTollExpense: number;
-  averageToll: number;
-  highestToll: number;
+  totalTollExpense: number | null;
+  averageToll: number | null;
+  highestToll: number | null;
+  currency?: Currency | null;
+  costs?: CurrencyTotal[];
   uncertainTolls: number;
   gpsTolls: number;
   barrierTolls: number;
@@ -193,14 +215,15 @@ export interface TollSummary {
 
 export interface FleetSummary {
   totalVehicles: number;
-  activeVehicles: number;
+  activeVehicles: number | null;
   totalTrips: number;
   totalTolls: number;
-  totalTollExpense: number;
+  totalTollExpense: number | null;
+  costs?: CurrencyTotal[];
   highCostTolls: number;
-  averageTollPerTrip: number;
+  averageTollPerTrip: number | null;
   flaggedTrips: number;
-  currency: Currency;
+  currency: Currency | null;
 }
 
 export interface TrendFilters extends DateFilters {
@@ -209,6 +232,7 @@ export interface TrendFilters extends DateFilters {
 }
 
 export interface TrendPoint {
+  currency?: Currency;
   bucket: string;
   tripCount: number;
   tollCount: number;
@@ -221,13 +245,15 @@ export interface FrequencyPoint {
 }
 
 export interface ExpenseSlice {
-  axles: AxleCount;
+  axles: number | null;
+  currency?: Currency;
   label: string;
   tollCount: number;
   tollExpense: number;
 }
 
 export interface VehicleRanking {
+  currency?: Currency;
   vehicleId: string;
   name: string;
   tollExpense: number;
@@ -249,6 +275,7 @@ export interface RoadFilters extends DateFilters {
 }
 
 export interface RoadExpense {
+  currency?: Currency;
   road: string;
   totalCost: number;
   crossings: number;
@@ -261,12 +288,13 @@ export interface HourlyCost {
   hour: number;
   tollCount: number;
   totalCost: number;
+  costs?: CurrencyTotal[];
 }
 
 export interface GpsHealthReport {
   vehicleId: string;
   vehicleName: string;
-  status: 'healthy' | 'warning';
+  status: 'healthy' | 'warning' | 'unknown';
   issueType: GpsIssueType;
   severity: Severity;
   lastAvailableAt: string | null;
@@ -279,11 +307,13 @@ export interface GpsHealthReport {
 }
 
 export interface VehicleEfficiency {
+  currency?: Currency | null;
+  costs?: CurrencyTotal[];
   vehicleId: string;
   name: string;
   distanceKm: number;
-  tollExpense: number;
-  costPerKm: number;
+  tollExpense: number | null;
+  costPerKm: number | null;
   trips: number;
 }
 
@@ -312,15 +342,15 @@ export interface DailyVehicleSummary {
   trips: number;
   tollCount: number;
   totalCost: number;
-  currency: Currency;
+  currency: Currency | null;
 }
 
-export interface VehicleDetails extends VehicleSummary {
+export type VehicleDetails = VehicleSummary & {
   recentTrips: Trip[];
   topRoads: RoadExpense[];
   trend: TrendPoint[];
   gpsHealth: GpsHealthReport;
-}
+};
 
 export interface ImportCounts {
   totalRecords: number;
@@ -344,12 +374,13 @@ export interface ImportJob {
   id: string;
   kind: ImportKind;
   fileName: string;
-  fileSizeBytes: number;
+  fileSizeBytes: number | null;
   state: ImportState;
   startedAt: string;
-  finishedAt: string;
+  finishedAt: string | null;
   isDemo: boolean;
   counts: ImportCounts;
+  storedCounts?: { inserted?: number; updated?: number; alreadyPresent?: number; writeErrors?: number };
   issues: ImportIssue[];
 }
 

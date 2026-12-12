@@ -20,7 +20,7 @@ export function ExpenseDonut({ slices }: { slices: ExpenseSlice[] }) {
             <ChartTooltipContent
               nameKey="label"
               hideLabel
-              formatter={(value) => formatCurrency(Number(value))}
+              formatter={(value) => formatCurrency(Number(value), slices[0]?.currency)}
             />
           }
         />
