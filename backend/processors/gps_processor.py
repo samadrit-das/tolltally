@@ -441,7 +441,7 @@ def process_gps(parquet_path, vehicle_id=None):
             seen.add(fingerprint)
 
             # --------------------------------------
-            # Zero-coordinate warning
+            # Reject zero coordinates
             # --------------------------------------
 
             if (
@@ -449,15 +449,13 @@ def process_gps(parquet_path, vehicle_id=None):
                 or point["longitude"] == 0
             ):
 
-                warnings.append({
+                invalid.append({
                     "row_number": row_number,
-                    "status": "warning",
-                    "message": (
-                        "Latitude or longitude is zero; "
-                        "verify this is intentional"
-                    ),
+                    "status": "invalid",
+                    "message": "Latitude or longitude is zero",
                     "record": public_point(point)
                 })
+                continue
 
             valid.append(point)
 
@@ -817,6 +815,19 @@ def main():
         # ------------------------------------------
 
         if args.jsonl:
+            for key, status in (
+                ("invalid_points", "rejected"),
+                ("duplicate_points", "ignored"),
+                ("warnings", "warning"),
+            ):
+                for issue in result[key]:
+                    record = issue.get("record") or {}
+                    print(json.dumps({"type": "issue", "data": {
+                        "row": issue.get("row_number"),
+                        "vehicle_id": issue.get("vehicle_id") or record.get("vehicle_id"),
+                        "status": status,
+                        "reason": issue.get("message") or issue.get("reason") or key.replace("_", " "),
+                    }}))
 
             for point in result["valid_points"]:
                 emit_record(

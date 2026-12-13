@@ -102,6 +102,7 @@ export interface ApiToll {
 }
 
 export interface ApiImport {
+  trips_saved?: number;
   report_id?: string;
   import_id?: string;
   import_type: 'vehicles' | 'gps';
@@ -255,7 +256,7 @@ export function mapImport(row: ApiImport, fileSizeBytes: number | null = null): 
       totalRecords: row.total_records ?? row.processed ?? 0,
       validRecords: row.processed ?? ((row.inserted ?? 0) + (row.updated ?? 0) + (row.already_present ?? 0)),
       duplicateRecords: row.duplicates ?? 0, invalidRecords: row.rejected ?? 0,
-      vehiclesProcessed: 0, tripsCreated: 0, tollsGenerated: 0,
+      vehiclesProcessed: 0, tripsCreated: row.trips_saved ?? 0, tollsGenerated: 0,
       failedJobs: row.status === 'failed' ? 1 : 0,
     },
     issues: issues.map((issue, index) => ({ id: `${id}-${index}`, ...issue })),

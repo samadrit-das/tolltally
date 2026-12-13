@@ -29,6 +29,21 @@ pub async fn init_db(db: &Database) -> mongodb::error::Result<()> {
         "day3_analyses",
     ];
 
+    db.collection::<Document>("processing_job_results")
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"job_id": 1, "trip_key": 1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+    db.collection::<Document>("import_result_rows")
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"report_id": 1, "_id": 1})
+                .build(),
+        )
+        .await?;
     let existing = db.list_collection_names().await?;
 
     // Create missing collections.

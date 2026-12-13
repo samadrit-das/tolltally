@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """JSON stdin/stdout bridge. Rust owns MongoDB; Python only detects trips."""
+from bisect import bisect_right
 import json
 import re
 import sys
@@ -38,9 +39,28 @@ def main():
                            min_trip_km=float(payload.get('min_trip_km', 1.0)))
     provider_type = tollguru_vehicle_type(config, result['tollguru_type'])
     trips = []
+    # Attribute cleaning issues to the trip whose time window contains the raw point.
+    starts = [utc(trip['start']) for trip in result['trips']]
+    ends = [utc(trip['end']) for trip in result['trips']]
+    raw_by_trip = [[] for _ in starts]
+    for row in raw:
+        try:
+            instant = utc(row['timestamp'])
+        except (ValueError, TypeError, KeyError):
+            continue
+        index = bisect_right(starts, instant) - 1
+        if index >= 0 and instant <= ends[index]:
+            raw_by_trip[index].append(row)
+    gap_counts = [0] * len(starts)
+    for warning in result['warnings']:
+        index = bisect_right(starts, utc(warning['start'])) - 1
+        if index >= 0 and utc(warning['end']) <= ends[index]:
+            gap_counts[index] += 1
     for i, trip in enumerate(result['trips'], 1):
         metadata = {k: v for k, v in trip.items() if k != 'points'}
         metadata['trip_number'] = i
+        _, quality = clean_points(raw_by_trip[i - 1], vehicle_id)
+        metadata['gps_quality'] = {**quality, 'gap_count': gap_counts[i - 1]}
         metadata['tollguru_type'] = provider_type
         # The CSV is stored for TollGuru in a subsequent step. Nothing is sent here.
         metadata['gps_csv'] = point_csv(trip['points'])

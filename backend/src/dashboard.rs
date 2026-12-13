@@ -548,7 +548,7 @@ pub async fn status(State(db): State<Database>) -> Result<Json<Value>, Error> {
     })))
 }
 
-fn csv_response(
+pub(crate) fn csv_response(
     file: &str,
     columns: &[(&str, &str)],
     documents: Vec<Document>,

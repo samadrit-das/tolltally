@@ -1,5 +1,10 @@
 'use client';
 
+import { toast } from 'sonner';
+import { backendOperations } from '@/services/http-api';
+import { downloadBlob } from '@/lib/download';
+import { getErrorMessage } from '@/lib/errors';
+import { Button } from '@/components/ui/button';
 import { DataState } from '@/components/shared/data-state';
 import { EmptyState, SectionCard, StatusBadge, type Tone } from '@/components/shared/ui-kit';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -112,6 +117,13 @@ function ImportRow({ job }: { job: ImportJob }) {
                 ))}
               </ul>
             </details>
+            {isHttpMode && job.state !== 'processing' && (
+              <Button variant="outline" size="sm" className="mt-2" onClick={() => {
+                void backendOperations.downloadImportReport(job.id)
+                  .then((blob) => downloadBlob(blob, job.kind + '-import-result.csv'))
+                  .catch((error) => toast.error(getErrorMessage(error, 'Could not download the report.')));
+              }}>Download report</Button>
+            )}
           </TableCell>
         </TableRow>
       ) : null}

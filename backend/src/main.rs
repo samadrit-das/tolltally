@@ -6,6 +6,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await?;
     println!("TollTally API listening on {}", listener.local_addr()?);
+    tolltally::start_processing_worker(db.clone());
     axum::serve(listener, tolltally::app(db)).await?;
     Ok(())
 }

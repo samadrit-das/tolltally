@@ -14,6 +14,30 @@ use sha2::{Digest, Sha256};
 pub type Error = (StatusCode, String);
 pub static PROCESSING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+pub fn log(event: &str, details: Value) {
+    let timestamp = Utc::now().to_rfc3339();
+    eprintln!(
+        "[{timestamp}] {event}: {}",
+        details.get("summary").unwrap_or(&details)
+    );
+    if let Err(error) = append_log(&json!({"time": timestamp, "event": event, "details": details}))
+    {
+        eprintln!("[{timestamp}] Could not write TollTally log: {error}");
+    }
+}
+
+fn append_log(record: &Value) -> std::io::Result<()> {
+    use std::io::Write;
+    static LOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOG.lock().unwrap_or_else(|error| error.into_inner());
+    let path = std::env::var_os("TOLLTALLY_LOG_FILE").unwrap_or_else(|| "tolltally.log".into());
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(file, "{record}")
+}
+
 pub fn internal(error: impl std::fmt::Display) -> Error {
     eprintln!("Backend operation failed: {error}");
     (

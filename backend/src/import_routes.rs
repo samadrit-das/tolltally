@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Multipart, State},
+    extract::{Multipart, Path as RoutePath, State},
     http::StatusCode,
     Json,
 };
@@ -9,10 +9,12 @@ use mongodb::{
     Database,
 };
 
+use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -54,6 +56,7 @@ pub struct ImportReport {
     pub rejected: usize,
     pub write_errors: usize,
     pub batches: usize,
+    pub trips_saved: usize,
 
     pub preprocessing_report: Option<Value>,
     pub error: Option<String>,
@@ -79,9 +82,35 @@ async fn save_batch(
     }
 
     let vehicles = collection == "vehicles";
+    let report_id = &report.report_id;
+    let results = db.collection::<Document>("import_result_rows");
+    let mut outcomes = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut outcome = doc! {"report_id": report_id, "kind": "record",
+        "vehicle_id": row.get("vehicle_id").cloned(), "timestamp": row.get("timestamp").cloned(),
+        "row": row.get("source_row").cloned(), "status": "present", "reason": "Record already present"};
+        if vehicles {
+            let current = db
+                .collection::<Document>(collection)
+                .find_one(doc! {"vehicle_id": row.get("vehicle_id").cloned()})
+                .await
+                .map_err(|e| e.to_string())?;
+            if current.as_ref().is_some_and(|current| {
+                row.iter()
+                    .any(|(key, value)| key != "source_row" && current.get(key) != Some(value))
+            }) {
+                outcome.insert("status", "updated");
+                outcome.insert("reason", "Existing vehicle fields changed");
+            }
+        }
+        outcomes.push(outcome);
+    }
     let updates = rows
         .into_iter()
-        .map(|record| import_update(record, vehicles))
+        .map(|mut record| {
+            record.remove("source_row");
+            import_update(record, vehicles)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     // MongoDB 7 supports a collection update command with multiple upserts.
     let result = db
@@ -95,6 +124,14 @@ async fn save_batch(
         Ok(response) => response,
         Err(error) => {
             report.write_errors += updates.len();
+            for outcome in &mut outcomes {
+                outcome.insert("status", "unconfirmed");
+                outcome.insert("reason", "MongoDB did not confirm the batch");
+            }
+            results
+                .insert_many(outcomes)
+                .await
+                .map_err(|e| e.to_string())?;
             return Err(error.to_string());
         }
     };
@@ -104,6 +141,31 @@ async fn save_batch(
     report.inserted += inserted;
     report.updated += updated;
     report.already_present += number("n").saturating_sub(inserted + updated);
+    for (field, status) in [("upserted", "inserted"), ("writeErrors", "write_failed")] {
+        if let Ok(entries) = response.get_array(field) {
+            for entry in entries.iter().filter_map(Bson::as_document) {
+                if let Some(outcome) =
+                    api::number(entry.get("index")).and_then(|i| outcomes.get_mut(i as usize))
+                {
+                    outcome.insert("status", status);
+                    outcome.insert(
+                        "reason",
+                        entry.get_str("errmsg").unwrap_or("New valid record"),
+                    );
+                }
+            }
+        }
+    }
+    if response.contains_key("writeConcernError") {
+        for outcome in &mut outcomes {
+            outcome.insert("status", "unconfirmed");
+            outcome.insert("reason", "MongoDB could not confirm the batch");
+        }
+    }
+    results
+        .insert_many(outcomes)
+        .await
+        .map_err(|e| e.to_string())?;
     if let Ok(errors) = response.get_array("writeErrors") {
         if let Some(first) = errors.first() {
             report.write_errors += errors.len();
@@ -219,6 +281,8 @@ fn prepare_record(collection: &str, raw: Value) -> Result<Document, String> {
 
     if !latitude.is_finite()
         || !longitude.is_finite()
+        || latitude == 0.0
+        || longitude == 0.0
         || !(-90.0..=90.0).contains(&latitude)
         || !(-180.0..=180.0).contains(&longitude)
     {
@@ -229,7 +293,8 @@ fn prepare_record(collection: &str, raw: Value) -> Result<Document, String> {
         "vehicle_id": id,
         "timestamp": timestamp,
         "latitude": latitude,
-        "longitude": longitude
+        "longitude": longitude,
+        "source_row": raw.get("source_row").and_then(Value::as_i64),
     })
 }
 
@@ -240,6 +305,7 @@ async fn process_file(
     script: &str,
     collection: &str,
     report: &mut ImportReport,
+    affected: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     let python = std::env::var("PYTHON_BIN")
         .or_else(|_| std::env::var("PYTHON_COMMAND"))
@@ -273,6 +339,8 @@ async fn process_file(
     let mut batch = Vec::with_capacity(limit);
 
     let mut received_report = false;
+    let result_rows = db.collection::<Document>("import_result_rows");
+    let mut issues = Vec::with_capacity(limit);
 
     // Read Python output incrementally.
     while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
@@ -289,8 +357,13 @@ async fn process_file(
 
                 let document = match prepare_record(collection, record) {
                     Ok(document) => document,
-                    Err(_) => {
+                    Err(reason) => {
                         report.rejected += 1;
+                        result_rows
+                            .insert_one(doc! {"report_id": &report.report_id, "kind": "issue",
+                            "status": "rejected", "reason": reason})
+                            .await
+                            .map_err(|e| e.to_string())?;
                         continue;
                     }
                 };
@@ -302,6 +375,14 @@ async fn process_file(
                     }
                 }
 
+                if collection == "gps_points" {
+                    affected.insert(
+                        document
+                            .get_str("vehicle_id")
+                            .map_err(|e| e.to_string())?
+                            .to_owned(),
+                    );
+                }
                 batch.push(document);
 
                 if batch.len() >= limit {
@@ -309,6 +390,19 @@ async fn process_file(
                 }
             }
 
+            "issue" => {
+                let mut issue =
+                    mongodb::bson::to_document(&raw["data"]).map_err(|e| e.to_string())?;
+                issue.insert("report_id", &report.report_id);
+                issue.insert("kind", "issue");
+                issues.push(issue);
+                if issues.len() >= limit {
+                    result_rows
+                        .insert_many(std::mem::take(&mut issues))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+            }
             "report" => {
                 report.preprocessing_report =
                     Some(raw.get("data").ok_or("Missing report data")?.clone());
@@ -342,6 +436,12 @@ async fn process_file(
         return Err("Python preprocessing report missing".into());
     }
 
+    if !issues.is_empty() {
+        result_rows
+            .insert_many(issues)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     // Save remaining records.
     save_batch(db, collection, batch, report).await?;
 
@@ -388,11 +488,64 @@ async fn run_import(
         .map_err(|e| error(e.to_string()))?;
 
     // Run the Python processor and import records.
-    let result = process_file(&db, &input, script, collection, &mut report).await;
+    api::log(
+        "import_started",
+        serde_json::json!({"summary": {"report_id": report.report_id, "kind": import_type, "file": report.file}}),
+    );
+    let mut affected = BTreeSet::new();
+    let result = process_file(&db, &input, script, collection, &mut report, &mut affected).await;
+    let mut detection_failed = false;
+    if collection == "gps_points" && (result.is_ok() || report.inserted > 0) {
+        let vehicles = affected.into_iter().collect::<Vec<_>>();
+        for ids in vehicles.chunks(50) {
+            match crate::day2_routes::detect(
+                &db,
+                crate::day2_routes::DetectTripsRequest {
+                    vehicles: ids.join(","),
+                    date: None,
+                    min_trip_km: None,
+                    protected_intervals: vec![],
+                },
+            )
+            .await
+            {
+                Ok(Json(summary)) => {
+                    report.trips_saved += summary.total_trips_saved;
+                    for vehicle in summary.vehicles {
+                        detection_failed |= vehicle.status != "completed";
+                        let mut rows = vec![
+                            doc! {"report_id": &report.report_id, "kind": "trip detection",
+                            "vehicle_id": &vehicle.vehicle_id, "status": &vehicle.status, "reason": &vehicle.details,
+                            "count": vehicle.trips_saved as i64},
+                        ];
+                        rows.extend(vehicle.trip_ids.into_iter().map(|id| doc! {"report_id": &report.report_id,
+                            "kind": "trip", "vehicle_id": &vehicle.vehicle_id, "trip_id": id, "status": "saved"}));
+                        if let Err(error) = db
+                            .collection::<Document>("import_result_rows")
+                            .insert_many(rows)
+                            .await
+                        {
+                            detection_failed = true;
+                            api::internal(error);
+                        }
+                    }
+                }
+                Err((_, reason)) => {
+                    detection_failed = true;
+                    api::log(
+                        "trip_detection_failed",
+                        serde_json::json!({"report_id": report.report_id, "reason": reason}),
+                    );
+                }
+            }
+        }
+    }
 
     match result {
         Ok(()) => {
-            report.status = if report.rejected > 0 {
+            report.status = if detection_failed {
+                "partial".into()
+            } else if report.rejected > 0 {
                 "completed_with_warnings".into()
             } else {
                 "completed".into()
@@ -415,6 +568,12 @@ async fn run_import(
     // Save the final report even if processing failed.
     save_report(&db, report_id, &report).await.map_err(error)?;
 
+    api::log(
+        "import_finished",
+        serde_json::json!({"summary": {"report_id": report.report_id,
+        "status": report.status, "inserted": report.inserted, "duplicates": report.duplicates,
+        "rejected": report.rejected, "trips_saved": report.trips_saved, "error": report.error}}),
+    );
     if report.error.is_some() {
         return Err((
             if report.write_errors > 0 {
@@ -643,4 +802,58 @@ pub async fn upload_gps(
     form: Multipart,
 ) -> Result<Json<ImportReport>, ApiError> {
     upload(db, form, Kind::Gps).await
+}
+
+pub async fn download_report(
+    State(db): State<Database>,
+    RoutePath(id): RoutePath<String>,
+) -> Result<axum::response::Response, ApiError> {
+    let object_id = ObjectId::parse_str(&id).map_err(|_| api::bad("Invalid import ID"))?;
+    let report = db
+        .collection::<Document>("import_reports")
+        .find_one(doc! {"_id": object_id})
+        .await
+        .map_err(api::internal)?
+        .ok_or_else(|| api::not_found("Import report not found"))?;
+    let mut rows = db
+        .collection::<Document>("import_result_rows")
+        .find(doc! {"report_id": &id})
+        .sort(doc! {"_id": 1})
+        .await
+        .map_err(api::internal)?
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(api::internal)?;
+    let mut summary = vec![
+        doc! {"kind": "summary", "status": report.get_str("status").ok(),
+        "reason": report.get_str("error").ok()},
+    ];
+    for field in [
+        "total_records",
+        "inserted",
+        "updated",
+        "duplicates",
+        "already_present",
+        "rejected",
+        "write_errors",
+        "trips_saved",
+    ] {
+        summary
+            .push(doc! {"kind": "summary", "reason": field, "count": report.get(field).cloned()});
+    }
+    summary.append(&mut rows);
+    crate::dashboard::csv_response(
+        "import-result.csv",
+        &[
+            ("kind", "kind"),
+            ("row", "row"),
+            ("vehicle_id", "vehicle_id"),
+            ("timestamp", "timestamp"),
+            ("trip_id", "trip_id"),
+            ("status", "status"),
+            ("reason", "reason"),
+            ("count", "count"),
+        ],
+        summary,
+    )
 }

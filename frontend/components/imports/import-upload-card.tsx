@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { refreshAllData } from '@/hooks/use-tolltally';
+import { downloadBlob } from '@/lib/download';
 import { getErrorMessage } from '@/lib/errors';
 import { api, isHttpMode } from '@/services/api';
 import { backendOperations } from '@/services/http-api';
@@ -53,6 +54,13 @@ export function ImportUploadCard({ kind, title, description, onImported }: Impor
       else if (state === 'partial' || state === 'completed_with_warnings') toast.warning(message);
       else toast.success(message);
       onImported(result);
+      if (isHttpMode) {
+        try {
+          downloadBlob(await backendOperations.downloadImportReport(result.job.id), kind + '-import-result.csv');
+        } catch (error) {
+          toast.error(getErrorMessage(error, 'Could not download the import report. Open Import history to retry.'));
+        }
+      }
       setFile(null);
       form.reset();
     } catch (error) {

@@ -66,6 +66,19 @@ pub async fn detect_trips(
     State(db): State<Database>,
     Json(request): Json<DetectTripsRequest>,
 ) -> Result<Json<DetectTripsResponse>, (StatusCode, String)> {
+    let _processing = api::PROCESSING.try_lock().map_err(|_| {
+        error(
+            StatusCode::CONFLICT,
+            "Trip or toll processing is already running",
+        )
+    })?;
+    detect(&db, request).await
+}
+
+pub(crate) async fn detect(
+    db: &Database,
+    request: DetectTripsRequest,
+) -> Result<Json<DetectTripsResponse>, api::Error> {
     let ids: Vec<String> = {
         let mut seen = HashSet::new();
         request
@@ -118,12 +131,6 @@ pub async fn detect_trips(
         }
     }
 
-    let _processing = api::PROCESSING.try_lock().map_err(|_| {
-        error(
-            StatusCode::CONFLICT,
-            "Trip or toll processing is already running",
-        )
-    })?;
     let gps_collection = db.collection::<Document>("gps_points");
     let vehicle_collection = db.collection::<Document>("vehicles");
     let mut summary = DetectTripsResponse {
@@ -361,7 +368,7 @@ pub async fn detect_trips(
         let documents = trips
             .iter()
             .map(|trip| {
-                let (id, mut record) = prepare_trip(trip, &vehicle_id, &detected["cleaning"])?;
+                let (id, mut record) = prepare_trip(trip, &vehicle_id, &trip["gps_quality"])?;
                 record.insert("gps_snapshot", &snapshot);
                 record.insert("detection_date", selected_day.map(|day| day.to_string()));
                 record.insert("min_trip_km", minimum);

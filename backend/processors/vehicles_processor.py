@@ -347,6 +347,7 @@ def process_vehicles(csv_path, vehicle_id=None):
     # ----------------------------------------------
 
     valid = []
+    valid_source_rows = []
 
     for item in candidates:
 
@@ -374,6 +375,7 @@ def process_vehicles(csv_path, vehicle_id=None):
         else:
 
             valid.append(item["data"])
+            valid_source_rows.append(item["row_number"])
 
     # ----------------------------------------------
     # STEP 5: GENERATE VEHICLE STATISTICS
@@ -422,6 +424,7 @@ def process_vehicles(csv_path, vehicle_id=None):
 
     report = {
         "valid_vehicles": valid,
+        "valid_source_rows": valid_source_rows,
         "invalid_vehicles": invalid,
         "duplicate_vehicles": duplicates,
         "conflicts": conflicts,
@@ -529,9 +532,22 @@ def main():
         # ------------------------------------------
 
         if args.jsonl:
+            for key, status in (
+                ("invalid_vehicles", "rejected"),
+                ("duplicate_vehicles", "ignored"),
+                ("conflicts", "rejected"),
+            ):
+                for issue in result[key]:
+                    record = issue.get("record") or {}
+                    print(json.dumps({"type": "issue", "data": {
+                        "row": issue.get("row_number"),
+                        "vehicle_id": issue.get("vehicle_id") or record.get("vehicle_id"),
+                        "status": status,
+                        "reason": issue.get("message") or issue.get("reason") or key.replace("_", " "),
+                    }}))
 
-            for vehicle in result["valid_vehicles"]:
-                emit_record(vehicle)
+            for vehicle, row in zip(result["valid_vehicles"], result["valid_source_rows"]):
+                emit_record({**vehicle, "source_row": row})
 
             compact_report = build_import_report(
                 result

@@ -405,7 +405,20 @@ export interface Day3Analysis {
   disclaimer?: string;
 }
 
+export interface TollJob {
+  id: string;
+  status: 'queued' | 'running' | 'completed' | 'completed_with_errors' | 'failed';
+  vehicles: string;
+  total: number;
+  processed: number;
+  failed: number;
+}
+
 export const backendOperations = {
+  startTollJob: (vehicles: string) => post<{ id: string }>('/processing/jobs', { vehicles }),
+  getTollJobs: () => request<TollJob[]>('/processing/jobs'),
+  downloadTollJob: (id: string) => response('/processing/jobs/' + encodeURIComponent(id) + '/report').then((r) => r.blob()),
+  downloadImportReport: (id: string) => response('/imports/' + encodeURIComponent(id) + '/report').then((r) => r.blob()),
   importServerFile: (kind: ImportKind, data: { file_path: string; batch_size?: number; vehicle_id?: string }) =>
     post<ApiImport>(`/import/${kind}`, data).then((report): ImportResult => ({ job: mapImport(report) })),
   getProcessingStatus: () => request<ProcessingStatus>('/processing/status'),

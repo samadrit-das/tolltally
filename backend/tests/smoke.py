@@ -180,7 +180,10 @@ def fixtures(directory):
         for i in range(14) for vehicle in (FIRST, SECOND)
     ]
     gps = directory / "gps.parquet"
-    pq.write_table(pa.Table.from_pylist([*rows, rows[0], {**rows[0], "latitude": 140.0}]), gps)
+    pq.write_table(pa.Table.from_pylist([
+        *rows, rows[0], {**rows[0], "latitude": 140.0},
+        {**rows[0], "latitude": 0.0}, {**rows[1], "longitude": 0.0},
+    ]), gps)
     revised = directory / "revised.parquet"
     pq.write_table(pa.Table.from_pylist([
         {**rows[0], "timestamp": start + timedelta(minutes=14), "latitude": 41.668 + 14 * 0.0015}
@@ -199,7 +202,7 @@ def mongo(container, name, expression):
     return result.stdout.strip()
 
 
-def exercise(base, files, database, container, debug, migrate, sample_dir=None):
+def exercise(base, files, database, container, debug, migrate, sample_dir=None, check_worker=False):
     def request(path, payload=None, status=200, headers=None, method=None):
         headers = dict(headers or {})
         if isinstance(payload, dict):
@@ -239,7 +242,12 @@ def exercise(base, files, database, container, debug, migrate, sample_dir=None):
     upload("gps", "text.parquet", b"plain text", 422)
     post("/api/import/vehicles", {"file_path": sys.executable}, 400)
     report = upload("gps", gps.name, gps.read_bytes())
-    assert (report["total_records"], report["inserted"], report["rejected"], report["duplicates"]) == (30, 28, 1, 1), report
+    assert (report["total_records"], report["inserted"], report["rejected"], report["duplicates"]) == (32, 28, 3, 1), report
+    assert report["trips_saved"] == 2, report
+    import_csv, _ = request(f"/api/imports/{report['report_id']}/report")
+    assert b"trip detection" in import_csv and b"ignored" in import_csv, import_csv
+    assert import_csv.count(b"Latitude or longitude is zero") == 2, import_csv
+    assert mongo(container, database, 'print(testDb.gps_points.countDocuments({$or:[{latitude:0},{longitude:0}]}));') == "0"
     indexes = mongo(container, database, """
         print(JSON.stringify({
           trip: testDb.trips.getIndexes().some(x => x.unique && x.key.trip_id === 1),
@@ -265,7 +273,7 @@ def exercise(base, files, database, container, debug, migrate, sample_dir=None):
 
     selection = {"vehicles": FIRST, "date": DAY}
     result = post("/api/trips/detect", selection)
-    assert result["vehicles"][0]["inserted"] == 1, result
+    assert result["vehicles"][0]["inserted"] == 0, result
     trip_id = result["vehicles"][0]["trip_ids"][0]
     result = post("/api/trips/detect", selection)
     assert result["vehicles"][0]["inserted"] == result["vehicles"][0]["updated"] == 0, result
@@ -289,6 +297,16 @@ def exercise(base, files, database, container, debug, migrate, sample_dir=None):
     assert legacy["api_calls"] == 1 and legacy["results"][0]["status"] == "completed", legacy
     legacy = post("/api/tollguru/calculate", {**selection, "max_calls": 1})
     assert legacy["api_calls"] == 0 and legacy["results"][0]["status"] == "cached", legacy
+    if check_worker:
+        job_id = post("/api/processing/jobs", {"vehicles": FIRST}, 202)["id"]
+        for _ in range(100):
+            job = next(row for row in get("/api/processing/jobs") if row["id"] == job_id)
+            if job["status"] not in ("queued", "running"):
+                break
+            time.sleep(0.1)
+        assert (job["status"], job["processed"], job["failed"]) == ("completed", 1, 0), job
+        job_csv = get(f"/api/processing/jobs/{job_id}/report")
+        assert trip_id.encode() in job_csv and b"true" in job_csv, job_csv
     print("PASS mixed timestamps, deterministic trip persistence, HTTP 500 retry, ticket events, and cache reuse")
 
     assert get(f"/vehicles/{FIRST}")["latest_gps_timestamp"] == f"{DAY}T10:13:00.000Z"
@@ -356,17 +374,13 @@ def exercise(base, files, database, container, debug, migrate, sample_dir=None):
     assert {row["currency"] for row in summary["totals_by_currency"]} == {"USD", "EUR"}
     print("PASS HTTP 400, malformed JSON, 429 Retry-After, database write recovery, and currency isolation")
 
-    assert post("/api/import/gps", {"file_path": str(revised)})["inserted"] == 1
-    result = post("/api/trips/detect", selection)
-    assert result["vehicles"][0]["updated"] == 1 and result["vehicles"][0]["trip_ids"] == [trip_id], result
+    assert post("/api/import/gps", {"file_path": str(revised)})["trips_saved"] == 1
     request(f"/tolls/{old_toll_id}", status=404)
     assert mongo(container, database, f'print(testDb.tolls.countDocuments({{trip_id: "{trip_id}"}}));') == "0"
     MockTollGuru.mode = "zero"
     assert post("/api/tolls/process", selection)["results"][0]["toll_count"] == 0
     assert get(f"/trips/{trip_id}")["toll_cost"] == 0.0
-    assert post("/api/import/gps", {"file_path": str(earlier)})["inserted"] == 1
-    result = post("/api/trips/detect", selection)
-    assert result["vehicles"][0]["superseded"] == 1, result
+    assert post("/api/import/gps", {"file_path": str(earlier)})["trips_saved"] == 1
     request(f"/trips/{trip_id}", status=404)
     assert get(f"/trips?vehicle={FIRST}")["total"] == 1
     print("PASS changed GPS, charge reconciliation, genuine zero cost, and superseded trip removal")
@@ -403,7 +417,7 @@ def main():
                "IMPORT_DIR": str(temp), "UPLOAD_DIR": str(temp / "uploads"), "DAY3_RESULTS_DIR": "",
                "DAY3_DEBUG_SEGMENTS_DIR": str(debug), "TOLLGURU_API_KEY": "test-only",
                "TOLLGURU_API_URL": f"http://127.0.0.1:{mock.server_port}/track", "DAY3_MAX_CALLS": "15",
-               "PYTHONDONTWRITEBYTECODE": "1"}
+               "PYTHONDONTWRITEBYTECODE": "1", "TOLLTALLY_LOG_FILE": str(temp / "tolltally.log")}
         try:
             mongo(args.mongo_container, database, "testDb.trips.createIndex({trip_id:1}, {unique:true});")
             with (temp / "backend.log").open("w", encoding="utf-8") as log:
@@ -426,7 +440,13 @@ def main():
                         print("PASS legacy GPS timestamp backfill")
 
                     exercise(base, files, database, args.mongo_container, debug,
-                             migrate if args.init_binary else None, args.sample_dir)
+                             migrate if args.init_binary else None, args.sample_dir, check_worker=True)
+                    events = [json.loads(line) for line in (temp / "tolltally.log").read_text().splitlines()]
+                    event = next(row["details"] for row in events if row["event"] == "tollguru_failure"
+                                 and row["details"]["summary"]["code"] == "INVALID_UPSTREAM_RESPONSE")
+                    assert event["request"]["body"] and event["response"]["body"], event
+                    assert "test-only" not in json.dumps(event)
+                    print("PASS TollGuru failure request and response logging")
                     if args.lambda_binary:
                         check_lambda(args.lambda_binary, env, log)
                 finally:

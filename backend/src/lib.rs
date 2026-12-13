@@ -4,6 +4,9 @@ mod day2_routes;
 mod day3_routes;
 pub mod db_init;
 mod import_routes;
+mod processing_jobs;
+
+pub use processing_jobs::start as start_processing_worker;
 mod toll_routes;
 mod trip_tolls;
 
@@ -28,6 +31,15 @@ pub fn app(db: Database) -> Router {
         .route("/tolls", get(dashboard::tolls))
         .route("/tolls/{id}", get(dashboard::toll))
         .route("/imports", get(dashboard::reports))
+        .route("/imports/{id}/report", get(import_routes::download_report))
+        .route(
+            "/processing/jobs",
+            get(processing_jobs::list).post(processing_jobs::create),
+        )
+        .route(
+            "/processing/jobs/{id}/report",
+            get(processing_jobs::download),
+        )
         .route("/exports/trips", get(dashboard::export_trips))
         .route("/exports/tolls", get(dashboard::export_tolls))
         .route("/exports/daily-summary", get(dashboard::export_daily))

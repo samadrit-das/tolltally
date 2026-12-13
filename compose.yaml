@@ -31,6 +31,7 @@ services:
       PYTHON_BIN: python
       IMPORT_DIR: /data
       DAY3_DEBUG_SEGMENTS_DIR: /results/day3_failed_segments
+      TOLLTALLY_LOG_FILE: /results/tolltally.log
     ports:
       - "127.0.0.1:${TOLLTALLY_API_PORT:-8080}:8080"
     volumes:

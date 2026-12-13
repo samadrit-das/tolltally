@@ -16,7 +16,7 @@ use crate::api::{self, Error};
 
 #[derive(Deserialize)]
 pub struct ProcessRequest {
-    vehicles: String,
+    pub(crate) vehicles: String,
     date: Option<String>,
     max_calls: Option<usize>,
 }
@@ -259,13 +259,50 @@ fn normalize(body: &Value, trip: &Document, hash: &str) -> Result<Normalized, Fa
     })
 }
 
+fn log_upstream(
+    id: &str,
+    url: &str,
+    csv: &str,
+    vehicle: &str,
+    status: Option<u16>,
+    body: &str,
+    failure: &Failure,
+) {
+    let key = std::env::var("TOLLGURU_API_KEY").unwrap_or_default();
+    let redact = |value: &str| {
+        if key.is_empty() {
+            value.to_owned()
+        } else {
+            value.replace(&key, "[redacted]")
+        }
+    };
+    let endpoint = reqwest::Url::parse(url).ok().map(|mut url| {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.set_query(None);
+        url.set_fragment(None);
+        redact(url.as_str())
+    });
+    api::log(
+        "tollguru_failure",
+        json!({
+            "summary": {"trip_id": id, "code": failure.code, "message": failure.message, "http_status": status},
+            "request": {"method": "POST", "url": endpoint, "content_type": "text/csv",
+                "query": {"mapProvider": "osrm", "vehicle": {"type": vehicle}, "isAsync": "false"},
+                "body": redact(csv)},
+            "response": {"status": status, "body": redact(body)}
+        }),
+    );
+}
+
 async fn request(
     client: &reqwest::Client,
     url: &str,
     csv: &str,
     vehicle: &str,
     remaining: &mut usize,
-) -> Result<String, Failure> {
+    id: &str,
+) -> Result<(String, u16), Failure> {
     if *remaining == 0 {
         return Err(Failure::new(
             "CALL_BUDGET_EXHAUSTED",
@@ -276,6 +313,7 @@ async fn request(
         .ok()
         .filter(|key| !key.trim().is_empty())
         .ok_or_else(|| Failure::new("CONFIGURATION_ERROR", "TOLLGURU_API_KEY is missing"))?;
+    let vehicle_type = vehicle;
     let vehicle = json!({"type": vehicle}).to_string();
     for attempt in 0..3 {
         *remaining -= 1;
@@ -291,32 +329,62 @@ async fn request(
             .body(csv.to_owned())
             .send()
             .await;
+        let network_error = response.is_err();
         let (failure, delay, retryable) = match response {
-            Ok(mut response) if response.status().is_success() => {
-                let mut body = Vec::new();
-                while let Some(chunk) = response.chunk().await.map_err(|_| {
-                    Failure::new(
-                        "UPSTREAM_READ_ERROR",
-                        "Reading the TollGuru response failed",
-                    )
-                })? {
-                    if body.len() + chunk.len() > 12_000_000 {
-                        return Err(Failure::new(
-                            "RESPONSE_TOO_LARGE",
-                            "TollGuru response exceeds the storage limit",
-                        ));
-                    }
-                    body.extend_from_slice(&chunk);
-                }
-                return String::from_utf8(body).map_err(|_| {
-                    Failure::new(
-                        "INVALID_UPSTREAM_RESPONSE",
-                        "TollGuru response is not UTF-8",
-                    )
-                });
-            }
-            Ok(response) => {
+            Ok(mut response) => {
                 let status = response.status().as_u16();
+                let mut body = Vec::new();
+                loop {
+                    let fail = match response.chunk().await {
+                        Ok(None) => break,
+                        Ok(Some(chunk)) if body.len() + chunk.len() <= 12_000_000 => {
+                            body.extend_from_slice(&chunk);
+                            continue;
+                        }
+                        Ok(Some(chunk)) => {
+                            body.extend_from_slice(&chunk[..12_000_000 - body.len()]);
+                            Failure::new(
+                                "RESPONSE_TOO_LARGE",
+                                "TollGuru response exceeded the storage limit (logged prefix)",
+                            )
+                        }
+                        Err(_) => Failure::new(
+                            "UPSTREAM_READ_ERROR",
+                            "Reading the TollGuru response failed (logged prefix)",
+                        ),
+                    };
+                    log_upstream(
+                        id,
+                        url,
+                        csv,
+                        vehicle_type,
+                        Some(status),
+                        &String::from_utf8_lossy(&body),
+                        &fail,
+                    );
+                    return Err(fail);
+                }
+                if response.status().is_success() {
+                    return match String::from_utf8(body) {
+                        Ok(body) => Ok((body, status)),
+                        Err(error) => {
+                            let fail = Failure::new(
+                                "INVALID_UPSTREAM_RESPONSE",
+                                "TollGuru response is not UTF-8",
+                            );
+                            log_upstream(
+                                id,
+                                url,
+                                csv,
+                                vehicle_type,
+                                Some(status),
+                                &String::from_utf8_lossy(error.as_bytes()),
+                                &fail,
+                            );
+                            Err(fail)
+                        }
+                    };
+                }
                 let retry_after = response
                     .headers()
                     .get("Retry-After")
@@ -333,8 +401,18 @@ async fn request(
                     429 => "RATE_LIMIT",
                     _ => "UPSTREAM_HTTP_ERROR",
                 };
+                let failure = Failure::new(code, format!("TollGuru returned HTTP {status}"));
+                log_upstream(
+                    id,
+                    url,
+                    csv,
+                    vehicle_type,
+                    Some(status),
+                    &String::from_utf8_lossy(&body),
+                    &failure,
+                );
                 (
-                    Failure::new(code, format!("TollGuru returned HTTP {status}")),
+                    failure,
                     retry_after.unwrap_or(1 << attempt),
                     matches!(status, 429 | 500 | 502 | 503 | 504),
                 )
@@ -352,6 +430,9 @@ async fn request(
                 error.is_timeout() || error.is_connect(),
             ),
         };
+        if network_error {
+            log_upstream(id, url, csv, vehicle_type, None, "", &failure);
+        }
         if !retryable || attempt == 2 || *remaining == 0 || delay > 10 {
             return Err(failure);
         }
@@ -406,20 +487,25 @@ async fn process_trip(
         .find_one(key.clone())
         .await
         .map_err(database_error)?;
-    let body = match cached
+    let (body, http_status) = match cached
         .as_ref()
         .and_then(|response| response.get_str("response").ok())
     {
-        Some(body) => body.to_owned(),
-        None => request(client, url, csv, vehicle, remaining).await?,
+        Some(body) => (body.to_owned(), 200),
+        None => request(client, url, csv, vehicle, remaining, id).await?,
     };
-    let parsed: Value = serde_json::from_str(&body).map_err(|_| {
-        Failure::new(
-            "INVALID_UPSTREAM_RESPONSE",
-            "TollGuru returned malformed JSON",
-        )
-    })?;
-    let Normalized { events, mut totals } = normalize(&parsed, trip, &hash)?;
+    let normalized = serde_json::from_str(&body)
+        .map_err(|_| {
+            Failure::new(
+                "INVALID_UPSTREAM_RESPONSE",
+                "TollGuru returned malformed JSON",
+            )
+        })
+        .and_then(|parsed| normalize(&parsed, trip, &hash))
+        .inspect_err(|failure| {
+            log_upstream(id, url, csv, vehicle, Some(http_status), &body, failure)
+        })?;
+    let Normalized { events, mut totals } = normalized;
     if cached.is_none() {
         responses
             .update_one(
@@ -480,6 +566,15 @@ pub async fn process(
     State(db): State<Database>,
     Json(input): Json<ProcessRequest>,
 ) -> Result<Json<Value>, Error> {
+    let filter = trip_filter(&input)?;
+    let max = input.max_calls.unwrap_or(10);
+    if !(1..=100).contains(&max) {
+        return Err(api::bad("max_calls must be between 1 and 100"));
+    }
+    process_request(db, filter, max).await
+}
+
+pub(crate) fn trip_filter(input: &ProcessRequest) -> Result<Document, Error> {
     let ids: BTreeSet<_> = input
         .vehicles
         .split(',')
@@ -490,10 +585,6 @@ pub async fn process(
         return Err(api::bad(
             "Provide 1 to 50 comma-separated vehicle IDs or all",
         ));
-    }
-    let max = input.max_calls.unwrap_or(10);
-    if !(1..=100).contains(&max) {
-        return Err(api::bad("max_calls must be between 1 and 100"));
     }
     let mut filter = doc! {"status": {"$ne": "superseded"}};
     if !input.vehicles.trim().eq_ignore_ascii_case("all") {
@@ -511,18 +602,83 @@ pub async fn process(
             ],
         );
     }
-    let _processing = api::PROCESSING.try_lock().map_err(|_| {
-        (
-            StatusCode::CONFLICT,
-            "Trip or toll processing is already running".into(),
-        )
-    })?;
+    Ok(filter)
+}
+
+pub(crate) fn client() -> Result<(reqwest::Client, String), Error> {
     let url = std::env::var("TOLLGURU_API_URL").map_err(api::internal)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(65))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(api::internal)?;
+    Ok((client, url))
+}
+
+async fn persist_failure(db: &Database, trip: &Document, id: &str, error: &Failure) -> bool {
+    let trips = db.collection::<Document>("trips");
+    let details = doc! {"code": error.code, "message": &error.message};
+    trips.update_one(doc! {"trip_id": id, "source_hash": trip.get("source_hash").cloned(),
+                    "status": {"$ne": "superseded"}}, doc! {
+                        "$set": {"status": "failed", "error": details, "toll_count": null, "toll_cost": null,
+                            "currency": null, "updated_at": bson::DateTime::now()},
+                        "$unset": {"request_hash": "", "route": "", "cost_by_currency": ""}
+                    }).await.map(|result| result.matched_count == 1).unwrap_or(false)
+}
+
+pub(crate) async fn job_trip(
+    db: &Database,
+    client: &reqwest::Client,
+    url: &str,
+    trip: &Document,
+) -> Document {
+    let id = trip.get_str("trip_id").unwrap_or_default();
+    let mut remaining = 3;
+    let mut row = match process_trip(db, client, url, trip, &mut remaining).await {
+        Ok((cached, count)) => {
+            let mut row =
+                doc! {"status": "completed", "cached": cached, "toll_count": count as i64};
+            if let Ok(Some(saved)) = db
+                .collection::<Document>("trips")
+                .find_one(doc! {"trip_id": id})
+                .await
+            {
+                for field in ["toll_cost", "currency", "cost_by_currency"] {
+                    if let Some(value) = saved.get(field) {
+                        row.insert(field, value.clone());
+                    }
+                }
+            }
+            row
+        }
+        Err(error) => {
+            let persisted = if matches!(
+                error.code,
+                "CONFIGURATION_ERROR" | "DATABASE_ERROR" | "RATE_LIMIT"
+            ) {
+                false
+            } else {
+                persist_failure(db, trip, id, &error).await
+            };
+            api::log(
+                "toll_trip_failed",
+                json!({"trip_id": id, "code": error.code, "reason": error.message}),
+            );
+            doc! {"status": "failed", "code": error.code, "reason": error.message, "failure_persisted": persisted}
+        }
+    };
+    row.extend(doc! {"trip_id": id, "vehicle_id": trip.get_str("vehicle_id").ok(), "api_calls": (3 - remaining) as i64});
+    row
+}
+
+async fn process_request(db: Database, filter: Document, max: usize) -> Result<Json<Value>, Error> {
+    let _processing = api::PROCESSING.try_lock().map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "Trip or toll processing is already running".into(),
+        )
+    })?;
+    let (client, url) = client()?;
     let trips = db.collection::<Document>("trips");
     let mut cursor = trips
         .find(filter)
@@ -539,13 +695,7 @@ pub async fn process(
                 results.push(json!({"trip_id": id, "status": "deferred", "error": {"code": error.code, "message": error.message}}));
             }
             Err(error) => {
-                let details = doc! {"code": error.code, "message": &error.message};
-                let persisted = trips.update_one(doc! {"trip_id": id, "source_hash": trip.get("source_hash").cloned(),
-                    "status": {"$ne": "superseded"}}, doc! {
-                        "$set": {"status": "failed", "error": details, "toll_count": null, "toll_cost": null,
-                            "currency": null, "updated_at": bson::DateTime::now()},
-                        "$unset": {"request_hash": "", "route": "", "cost_by_currency": ""}
-                    }).await.map(|result| result.matched_count == 1).unwrap_or(false);
+                let persisted = persist_failure(&db, &trip, id, &error).await;
                 results.push(json!({"trip_id": id, "status": "failed", "failure_persisted": persisted,
                     "error": {"code": error.code, "message": error.message}}));
                 if matches!(error.code, "RATE_LIMIT" | "CONFIGURATION_ERROR") {
