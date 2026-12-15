@@ -14,8 +14,13 @@ import { getErrorMessage } from '@/lib/errors';
 import { api, isHttpMode } from '@/services/api';
 import type { Vehicle, VehicleSummary } from '@/types';
 import { VehicleFormDialog } from './vehicle-form-dialog';
+import { LiveVehicleSettings } from './live-vehicle-settings';
 
 export function VehicleSettingsView() {
+  return isHttpMode ? <LiveVehicleSettings /> : <DemoVehicleSettings />;
+}
+
+function DemoVehicleSettings() {
   const vehicles = useVehicleConfig();
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<Vehicle | null>(null);

@@ -126,12 +126,22 @@ export interface Trip {
   maxGapMinutes: number;
   lastValidFixAt: string;
   flagReason: string | null;
+  tripNumber?: number;
+  bookmarked?: boolean;
+  ticketSplitStatus?: 'complete' | 'pending' | 'needs_review';
+  ticketSplitNote?: string | null;
+  pricingStale?: boolean;
+  pricedVehicleType?: string | null;
+  priceRange?: { min: number; max: number; currency: Currency } | null;
+  tollChargeRanges?: { min: number; max: number; currency: Currency }[];
 }
 
 export type TripSortKey = 'startTime' | 'tollCost' | 'distanceKm' | 'durationMinutes';
 
 export interface TripFilters extends DateFilters, PageParams {
   vehicleId?: string;
+  charged?: boolean;
+  bookmarked?: boolean;
   status?: TripStatus | 'all';
   minCost?: number;
   maxCost?: number;
@@ -175,6 +185,7 @@ export interface TollTransaction {
   lat: number | null;
   lng: number | null;
   chargeBasis?: string | null;
+  paymentRates?: Record<string, number>;
   entryTime?: string | null;
   exitTime?: string | null;
 }
@@ -380,7 +391,10 @@ export interface ImportJob {
   finishedAt: string | null;
   isDemo: boolean;
   counts: ImportCounts;
-  storedCounts?: { inserted?: number; updated?: number; alreadyPresent?: number; writeErrors?: number };
+  storedCounts?: {
+    inserted?: number; updated?: number; alreadyPresent?: number; writeErrors?: number;
+    tripsDetected?: number; tripsInserted?: number; tripsUpdated?: number;
+  };
   issues: ImportIssue[];
 }
 

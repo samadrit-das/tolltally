@@ -484,7 +484,8 @@ function materializeTrip(
     draft.status === 'processing_failed'
       ? []
       : buildTolls(draft, tripId, stops, stopKm, timeAt, random, nextTollId);
-  const tollCost = sumMoney(tolls.map((toll) => toll.calculatedToll));
+  const tollCharges = tolls.map((toll) => toll.calculatedToll);
+  const tollCost = sumMoney(tollCharges);
 
   const trip: TripRecord = {
     id: tripId,
@@ -497,6 +498,9 @@ function materializeTrip(
     distanceKm,
     tollCount: tolls.length,
     tollCost,
+    tollChargeRanges: tollCharges.length ? [{
+      min: Math.min(...tollCharges), max: Math.max(...tollCharges), currency: CURRENCY,
+    }] : [],
     currency: CURRENCY,
     status: draft.status,
     gpsQuality: draft.gpsQuality,

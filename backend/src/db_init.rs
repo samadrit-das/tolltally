@@ -132,6 +132,7 @@ pub async fn init_db(db: &Database) -> mongodb::error::Result<()> {
             false,
         ),
         ("trips", doc! {"start_time": -1, "trip_id": 1}, false, false),
+        ("trips", doc! {"date": 1, "vehicle_id": 1, "start_time": -1}, false, false),
         ("tolls", doc! {"toll_id": 1}, true, true),
         (
             "tolls",
@@ -151,6 +152,7 @@ pub async fn init_db(db: &Database) -> mongodb::error::Result<()> {
             true,
             true,
         ),
+        ("api_responses", doc! {"request_hash": 1}, false, false),
         (
             "day3_analyses",
             doc! {"vehicle_id": 1, "date": 1, "gps_hash": 1},

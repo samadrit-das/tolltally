@@ -134,8 +134,8 @@ function TopRoadsCard() {
       title="Costliest roads"
       description="Roads with the largest share of toll spend."
       action={
-        <Button variant="link" nativeButton={false} render={<Link href="/intelligence" />}>
-          Details
+        <Button variant="link" nativeButton={false} render={<Link href="/transactions" />}>
+          View transactions
         </Button>
       }
     >

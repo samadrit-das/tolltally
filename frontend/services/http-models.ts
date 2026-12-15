@@ -57,6 +57,15 @@ interface ApiQuality {
 export interface ApiTrip {
   trip_id: string;
   vehicle_id: string;
+  trip_number?: number;
+  bookmarked?: boolean;
+  ticket_split_status?: Trip['ticketSplitStatus'];
+  ticket_split_note?: string | null;
+  toll_pricing_stale?: boolean;
+  priced_vehicle_type?: string | null;
+  tollguru_type?: string | null;
+  toll_price_range?: Trip['priceRange'];
+  toll_charge_ranges?: Trip['tollChargeRanges'];
   status: 'completed' | 'detected' | 'failed';
   start_time?: string | null;
   end_time?: string | null;
@@ -92,6 +101,7 @@ export interface ApiToll {
   charge: number;
   currency: string;
   charge_basis?: string | null;
+  payment_rates?: Record<string, number>;
   coordinates?: Position | null;
   entry_coordinates?: Position | null;
   exit_coordinates?: Position | null;
@@ -102,6 +112,9 @@ export interface ApiToll {
 }
 
 export interface ApiImport {
+  trips_detected?: number;
+  trips_inserted?: number;
+  trips_updated?: number;
   trips_saved?: number;
   report_id?: string;
   import_id?: string;
@@ -145,13 +158,23 @@ export function mapTrip(row: ApiTrip): Trip {
   const gaps = quality?.gap_count ?? gapWarnings.length;
   return {
     id: row.trip_id, vehicleId: row.vehicle_id,
+    tripNumber: row.trip_number,
+    bookmarked: row.bookmarked ?? false,
+    ticketSplitStatus: row.ticket_split_status,
+    ticketSplitNote: row.ticket_split_note,
+    pricingStale: row.toll_pricing_stale,
+    pricedVehicleType: row.priced_vehicle_type ?? row.tollguru_type,
+    priceRange: row.status === 'completed' ? row.toll_price_range : null,
+    tollChargeRanges: row.toll_charge_ranges,
     startTime: start, endTime: end,
     originName: row.origin_name ?? positionLabel(row.start_coordinates, 'Trip start'),
     destinationName: row.destination_name ?? positionLabel(row.end_coordinates, 'Trip end'),
     durationMinutes: (row.duration_seconds ?? (Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0)) / 60,
     distanceKm: row.distance_km ?? 0,
-    tollCount: row.toll_count ?? null, tollCost: row.toll_cost ?? null,
-    currency: row.currency ?? null, costs: row.cost_by_currency,
+    tollCount: row.status === 'completed' ? row.toll_count ?? null : null,
+    tollCost: row.status === 'completed' ? row.toll_cost ?? null : null,
+    currency: row.status === 'completed' ? row.currency ?? null : null,
+    costs: row.status === 'completed' ? row.cost_by_currency : undefined,
     status: row.status === 'failed' ? 'processing_failed' : row.status,
     gpsQuality: invalid || gaps || duplicates || quality?.same_time_conflicts || quality?.out_of_order_dropped || quality?.isolated_spikes ? 'fair' : quality ? 'good' : 'unknown',
     invalidPoints: invalid, duplicatePoints: duplicates, gapCount: gaps,
@@ -171,7 +194,7 @@ export function mapToll(row: ApiToll): TollTransaction {
     detection: null, entryName: row.entry_name ?? '—', exitName: row.exit_name ?? '—',
     entryTime: row.entry_time, exitTime: row.exit_time, timestamp: row.timestamp ?? row.exit_time ?? row.entry_time ?? null,
     calculatedToll: row.charge, currency: row.currency, status: 'calculated',
-    chargeBasis: row.charge_basis, rates: {},
+    chargeBasis: row.charge_basis, rates: {}, paymentRates: row.payment_rates,
     lng: point?.[0] ?? null, lat: point?.[1] ?? null,
   };
 }
@@ -250,7 +273,10 @@ export function mapImport(row: ApiImport, fileSizeBytes: number | null = null): 
   }
   return {
     id, kind: row.import_type, fileName: row.file ?? row.file_path ?? 'Import', fileSizeBytes,
-    state: row.status, storedCounts: { inserted: row.inserted, updated: row.updated, alreadyPresent: row.already_present, writeErrors: row.write_errors },
+    state: row.status, storedCounts: {
+      inserted: row.inserted, updated: row.updated, alreadyPresent: row.already_present, writeErrors: row.write_errors,
+      tripsDetected: row.trips_detected, tripsInserted: row.trips_inserted, tripsUpdated: row.trips_updated,
+    },
     startedAt: row.started_at, finishedAt: row.completed_at ?? null, isDemo: false,
     counts: {
       totalRecords: row.total_records ?? row.processed ?? 0,

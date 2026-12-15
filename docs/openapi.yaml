@@ -28,6 +28,7 @@ paths:
     get:
       summary: List vehicles
       parameters:
+        - $ref: '#/components/parameters/configuration'
         - $ref: '#/components/parameters/vehicle'
         - $ref: '#/components/parameters/from'
         - $ref: '#/components/parameters/to'
@@ -47,6 +48,7 @@ paths:
       summary: Get vehicle
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
+        - $ref: '#/components/parameters/configuration'
         - $ref: '#/components/parameters/from'
         - $ref: '#/components/parameters/to'
       responses:
@@ -60,6 +62,74 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+    patch:
+      summary: Update an existing vehicle configuration
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VehiclePatch' }
+      responses:
+        '200':
+          description: Updated configuration
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Vehicle' }
+        default: { $ref: '#/components/responses/RequestError' }
+  /api/vehicles/{id}/overview:
+    get:
+      summary: Vehicle 360° metrics and configuration
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+      responses:
+        '200':
+          description: Vehicle overview
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  vehicle: { $ref: '#/components/schemas/Vehicle' }
+                  metrics: { $ref: '#/components/schemas/ExplorerMetrics' }
+                  active_dates: { type: integer }
+        default: { $ref: '#/components/responses/RequestError' }
+  /api/toll-explorer/by-date:
+    get:
+      summary: Fleet rollups for an inclusive UTC date range
+      parameters:
+        - { name: from, in: query, required: true, schema: { type: string, format: date } }
+        - { name: to, in: query, required: true, schema: { type: string, format: date } }
+        - $ref: '#/components/parameters/page'
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200': { $ref: '#/components/responses/ExplorerPage' }
+        default: { $ref: '#/components/responses/RequestError' }
+  /api/toll-explorer/by-vehicle:
+    get:
+      summary: Daily rollups for a vehicle
+      parameters:
+        - { name: vehicle_id, in: query, required: true, schema: { type: string } }
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+        - $ref: '#/components/parameters/page'
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200': { $ref: '#/components/responses/ExplorerPage' }
+        default: { $ref: '#/components/responses/RequestError' }
+  /api/toll-explorer/dates/{date}/vehicles:
+    get:
+      summary: Rollups for vehicles active on one UTC date
+      parameters:
+        - { name: date, in: path, required: true, schema: { type: string, format: date } }
+        - $ref: '#/components/parameters/page'
+        - $ref: '#/components/parameters/limit'
+      responses:
+        '200': { $ref: '#/components/responses/ExplorerPage' }
+        default: { $ref: '#/components/responses/RequestError' }
   /vehicles/{id}/trips:
     get:
       summary: List a vehicle's trips
@@ -68,6 +138,8 @@ paths:
         - $ref: '#/components/parameters/from'
         - $ref: '#/components/parameters/to'
         - $ref: '#/components/parameters/status'
+        - $ref: '#/components/parameters/charged'
+        - $ref: '#/components/parameters/bookmarked'
         - $ref: '#/components/parameters/page'
         - $ref: '#/components/parameters/limit'
         - $ref: '#/components/parameters/sort'
@@ -90,6 +162,8 @@ paths:
         - $ref: '#/components/parameters/from'
         - $ref: '#/components/parameters/to'
         - $ref: '#/components/parameters/status'
+        - $ref: '#/components/parameters/charged'
+        - $ref: '#/components/parameters/bookmarked'
         - $ref: '#/components/parameters/page'
         - $ref: '#/components/parameters/limit'
         - $ref: '#/components/parameters/sort'
@@ -120,6 +194,43 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+  /api/trips/{id}/bookmark:
+    patch:
+      summary: Set a trip bookmark
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TripBookmark' }
+      responses:
+        '200':
+          description: Saved bookmark state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TripBookmark' }
+        default: { $ref: '#/components/responses/RequestError' }
+  /api/trips/{id}/recalculate:
+    post:
+      summary: Recalculate one trip using the current vehicle classification
+      description: Allows up to three paid TollGuru requests including retries.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Published pricing
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  trip_id: { type: string }
+                  status: { const: completed }
+                  cached: { type: boolean }
+                  toll_count: { type: integer }
+                  api_calls: { type: integer }
+        default: { $ref: '#/components/responses/RequestError' }
   /tolls:
     get:
       summary: List toll transactions
@@ -175,6 +286,18 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+  /api/processing/jobs/events:
+    get:
+      summary: Stream persisted toll job snapshots
+      description: The standalone backend sends a jobs event with a JSON history array on connection and after job changes.
+      responses:
+        '200':
+          description: Server-sent event stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '503':
+          description: The background worker is unavailable in this runtime
   /api/processing/status:
     get:
       summary: Get persisted processing counts
@@ -284,6 +407,7 @@ paths:
   /api/import/upload/vehicles:
     post:
       summary: Upload vehicle CSV
+      description: Accepts a single CSV file up to 64 MiB on the local API.
       requestBody:
         required: true
         content:
@@ -303,6 +427,7 @@ paths:
   /api/import/upload/gps:
     post:
       summary: Upload GPS Parquet
+      description: Accepts a single Parquet file up to 500 MiB on the local API.
       requestBody:
         required: true
         content:
@@ -395,18 +520,78 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
 components:
+  responses:
+    RequestError:
+      description: Request error
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ExplorerPage:
+      description: Page of UTC date or vehicle rollups
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              page: { type: integer }
+              limit: { type: integer }
+              total: { type: integer }
+              items:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    date: { type: string, format: date }
+                    vehicle_id: { type: string }
+                    vehicle:
+                      anyOf:
+                        - { $ref: '#/components/schemas/Vehicle' }
+                        - { type: 'null' }
+                    metrics: { $ref: '#/components/schemas/ExplorerMetrics' }
   parameters:
+    configuration: { name: configuration, in: query, required: false, schema: { type: boolean, default: false } }
     vehicle: { name: vehicle, in: query, required: false, schema: { type: string } }
     requiredVehicle: { name: vehicle, in: query, required: true, schema: { type: string } }
     from: { name: from, in: query, required: false, schema: { type: string, format: date } }
     to: { name: to, in: query, required: false, schema: { type: string, format: date } }
     date: { name: date, in: query, required: false, schema: { type: string, format: date } }
     status: { name: status, in: query, required: false, schema: { type: string, enum: [detected, completed, failed] } }
+    charged: { name: charged, in: query, required: false, schema: { type: boolean, default: false } }
+    bookmarked: { name: bookmarked, in: query, required: false, schema: { type: boolean, default: false } }
     page: { name: page, in: query, required: false, schema: { type: integer, minimum: 1, default: 1 } }
     limit: { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
     sort: { name: sort, in: query, required: false, schema: { type: string, enum: [asc, desc], default: desc } }
     retry: { name: retry, in: query, required: false, schema: { type: boolean, default: false } }
   schemas:
+    ExplorerMetrics:
+      type: object
+      properties:
+        trip_count: { type: integer }
+        distance_km: { type: number }
+        toll_count: { type: integer }
+        vehicle_count: { type: integer }
+        unpriced_trips: { type: integer }
+        currency_neutral_zero_trips: { type: integer }
+        totals_by_currency: { type: array, items: { $ref: '#/components/schemas/CurrencyTotal' } }
+        average_costs:
+          type: array
+          items:
+            type: object
+            properties:
+              currency: { type: string }
+              cost: { type: number }
+              trip_count: { type: integer }
+    VehiclePatch:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        vehicle_type: { type: string, enum: [2AxlesAuto, 2AxlesTruck, 3AxlesTruck, 5AxlesTruck] }
+        axle_count: { type: integer, enum: [2, 3, 5] }
+        axles: { type: integer, enum: [2, 3, 5] }
+        name: { type: string, minLength: 1, maxLength: 120 }
+        license_plate: { type: string, maxLength: 32 }
+        description: { type: string, maxLength: 1000 }
     CurrencyTotal:
       type: object
       properties:
@@ -426,12 +611,19 @@ components:
         daily_cost_trend: { type: array, items: { type: object } }
         recent_trips: { type: array, items: { $ref: '#/components/schemas/Trip' } }
         recent_tolls: { type: array, items: { $ref: '#/components/schemas/Toll' } }
+    TripBookmark:
+      type: object
+      required: [bookmarked]
+      additionalProperties: false
+      properties:
+        bookmarked: { type: boolean }
     Trip:
       type: object
       properties:
         trip_id: { type: string }
         vehicle_id: { type: string }
         trip_number: { type: integer }
+        bookmarked: { type: boolean, default: false }
         start_time: { type: string, format: date-time }
         end_time: { type: string, format: date-time }
         date: { type: string }
@@ -445,7 +637,15 @@ components:
         currency: { type: [string, 'null'] }
         cost_by_currency: { type: array, items: { $ref: '#/components/schemas/CurrencyTotal' } }
         route: { type: object }
-        route_geometry: { type: object }
+        route_geometry: { type: [object, 'null'] }
+        priced_vehicle_type: { type: string }
+        toll_pricing_stale: { type: boolean }
+        toll_price_range:
+          type: [object, 'null']
+          properties:
+            currency: { type: string }
+            min: { type: number }
+            max: { type: number }
         start_coordinates: { type: [array, 'null'], items: { type: number } }
         end_coordinates: { type: [array, 'null'], items: { type: number } }
         gps_quality: { type: object }
@@ -469,12 +669,17 @@ components:
         exit_coordinates: { type: [array, 'null'], items: { type: number } }
         charge: { type: number }
         charge_basis: { type: string }
+        payment_rates: { type: object, additionalProperties: { type: number } }
         currency: { type: string }
     Vehicle:
       type: object
       properties:
         vehicle_id: { type: string }
         vehicle_type: { type: string }
+        tollguru_type: { type: string }
+        name: { type: string }
+        vehicle_name: { type: string }
+        updated_at: { type: string, format: date-time }
         vehicle_class: { type: [string, 'null'] }
         axle_count: { type: [integer, 'null'] }
         trip_count: { type: integer }

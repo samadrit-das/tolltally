@@ -6,21 +6,30 @@ use crate::{
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    response::Response,
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     Json,
 };
-use futures::TryStreamExt;
+use futures::{stream, StreamExt, TryStreamExt};
 use mongodb::{
     bson::{doc, oid::ObjectId, DateTime, Document},
     Database,
 };
 use serde_json::{json, Value};
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    convert::Infallible,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        LazyLock,
+    },
     time::Duration,
 };
 
 static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+static JOB_CHANGES: LazyLock<tokio::sync::watch::Sender<()>> =
+    LazyLock::new(|| tokio::sync::watch::Sender::new(()));
 const BATCH_SIZE: i64 = 25;
 
 pub fn start(db: Database) {
@@ -78,6 +87,7 @@ pub async fn create(
         })
         .await
         .map_err(api::internal)?;
+    JOB_CHANGES.send_replace(());
     api::log(
         "toll_job_queued",
         json!({"job_id": id.to_hex(), "total": total}),
@@ -106,6 +116,7 @@ async fn run_batch(db: &Database) -> Result<bool, Error> {
         )
         .await
         .map_err(api::internal)?;
+        JOB_CHANGES.send_replace(());
     }
     let (client, url) = trip_tolls::client()?;
     let mut filter = job.get_document("filter").map_err(api::internal)?.clone();
@@ -161,6 +172,7 @@ async fn run_batch(db: &Database) -> Result<bool, Error> {
         )
         .await
         .map_err(api::internal)?;
+        JOB_CHANGES.send_replace(());
         api::log(
             "toll_job_finished",
             json!({"job_id": id.to_hex(), "status": status, "failed": failed}),
@@ -188,6 +200,7 @@ async fn run_batch(db: &Database) -> Result<bool, Error> {
             .upsert(true)
             .await
             .map_err(api::internal)?;
+        JOB_CHANGES.send_replace(());
         if stop {
             jobs.update_one(
                 job_key,
@@ -195,6 +208,7 @@ async fn run_batch(db: &Database) -> Result<bool, Error> {
             )
             .await
             .map_err(api::internal)?;
+            JOB_CHANGES.send_replace(());
             api::log(
                 "toll_job_stopped",
                 json!({"job_id": id.to_hex(), "reason": "See the failed trip in the result report"}),
@@ -206,29 +220,71 @@ async fn run_batch(db: &Database) -> Result<bool, Error> {
 }
 
 pub async fn list(State(db): State<Database>) -> Result<Json<Vec<Value>>, Error> {
+    Ok(Json(job_history(&db).await?))
+}
+
+pub async fn events(State(db): State<Database>) -> Result<Response, Error> {
+    if !WORKER_STARTED.load(Ordering::Acquire) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Live toll job updates require the standalone TollTally API".into(),
+        ));
+    }
+    // Subscribe before reading the snapshot so a write during the query triggers another update.
+    let changes = JOB_CHANGES.subscribe();
+    let initial = job_history(&db).await?;
+    let updates = stream::unfold((db, changes), |(db, mut changes)| async move {
+        changes.changed().await.ok()?;
+        // Coalesce bursts from cached trips into a single persisted snapshot.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        changes.borrow_and_update();
+        let jobs = job_history(&db).await.ok()?;
+        Some((Ok::<_, Infallible>(jobs_event(jobs)), (db, changes)))
+    });
+    let events = stream::once(async move { Ok(jobs_event(initial).retry(Duration::from_secs(3))) })
+        .chain(updates);
+    Ok((
+        [("x-accel-buffering", "no")],
+        Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))),
+    )
+        .into_response())
+}
+
+fn jobs_event(jobs: Vec<Value>) -> Event {
+    Event::default()
+        .event("jobs")
+        .data(Value::Array(jobs).to_string())
+}
+
+async fn job_history(db: &Database) -> Result<Vec<Value>, Error> {
     let mut jobs = db
         .collection::<Document>("processing_jobs")
-        .find(doc! {})
-        .sort(doc! {"_id": -1})
-        .limit(30)
+        .aggregate([
+            doc! {"$sort": {"_id": -1}},
+            doc! {"$limit": 30},
+            doc! {"$lookup": {
+                "from": "processing_job_results", "localField": "_id", "foreignField": "job_id", "as": "counts",
+                "pipeline": [{"$group": {"_id": null, "processed": {"$sum": 1},
+                    "tolls_saved": {"$sum": "$toll_count"},
+                    "failed": {"$sum": {"$cond": [{"$eq": ["$status", "failed"]}, 1, 0]}}}}]
+            }},
+            doc! {"$project": {"vehicles": 1, "status": 1, "total": 1,
+                "processed": {"$toLong": {"$ifNull": [{"$first": "$counts.processed"}, 0]}},
+                "tolls_saved": {"$toLong": {"$ifNull": [{"$first": "$counts.tolls_saved"}, 0]}},
+                "failed": {"$toLong": {"$ifNull": [{"$first": "$counts.failed"}, 0]}}
+            }},
+        ])
         .await
         .map_err(api::internal)?;
-    let results = db.collection::<Document>("processing_job_results");
     let mut output = Vec::new();
     while let Some(job) = jobs.try_next().await.map_err(api::internal)? {
         let id = job.get_object_id("_id").map_err(api::internal)?;
-        let processed = results
-            .count_documents(doc! {"job_id": id})
-            .await
-            .map_err(api::internal)?;
-        let failed = results
-            .count_documents(doc! {"job_id": id, "status": "failed"})
-            .await
-            .map_err(api::internal)?;
         output.push(json!({"id": id.to_hex(), "status": job.get_str("status").ok(), "vehicles": job.get_str("vehicles").ok(),
-            "total": job.get_i64("total").unwrap_or_default(), "processed": processed, "failed": failed}));
+            "total": job.get_i64("total").unwrap_or_default(), "processed": job.get_i64("processed").unwrap_or_default(),
+            "tolls_saved": job.get_i64("tolls_saved").unwrap_or_default(),
+            "failed": job.get_i64("failed").unwrap_or_default()}));
     }
-    Ok(Json(output))
+    Ok(output)
 }
 
 pub async fn download(

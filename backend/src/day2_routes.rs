@@ -13,7 +13,7 @@ use tokio::{io::AsyncWriteExt, process::Command};
 
 #[derive(Debug, Deserialize)]
 pub struct DetectTripsRequest {
-    /// "VEHICLE_1,VEHICLE_2"
+    /// "all" or "VEHICLE_1,VEHICLE_2"
     pub vehicles: String,
     /// UTC date, optional. Omit to detect trips across midnight.
     pub date: Option<String>,
@@ -66,20 +66,42 @@ pub async fn detect_trips(
     State(db): State<Database>,
     Json(request): Json<DetectTripsRequest>,
 ) -> Result<Json<DetectTripsResponse>, (StatusCode, String)> {
-    let _processing = api::PROCESSING.try_lock().map_err(|_| {
+    let processing = api::PROCESSING.try_lock().map_err(|_| {
         error(
             StatusCode::CONFLICT,
             "Trip or toll processing is already running",
         )
     })?;
-    detect(&db, request).await
+    // Keep accepted detection running if the browser leaves the page.
+    tokio::spawn(async move {
+        let _processing = processing;
+        let id = bson::oid::ObjectId::new().to_hex();
+        let result = detect(&db, request, |summary, total| {
+            crate::import_routes::publish_recalculation(&db, &id, summary, total);
+        }).await;
+        crate::import_routes::clear_progress();
+        result
+    })
+    .await
+    .map_err(api::internal)?
 }
 
 pub(crate) async fn detect(
     db: &Database,
     request: DetectTripsRequest,
+    mut progress: impl FnMut(&DetectTripsResponse, usize),
 ) -> Result<Json<DetectTripsResponse>, api::Error> {
-    let ids: Vec<String> = {
+    let all_vehicles = request.vehicles.trim().eq_ignore_ascii_case("all");
+    let gps_collection = db.collection::<Document>("gps_points");
+    let mut ids: Vec<String> = if all_vehicles {
+        gps_collection
+            .distinct("vehicle_id", doc! {"vehicle_id": {"$type": "string", "$ne": ""}})
+            .await
+            .map_err(api::internal)?
+            .into_iter()
+            .filter_map(|id| id.as_str().map(str::to_owned))
+            .collect()
+    } else {
         let mut seen = HashSet::new();
         request
             .vehicles
@@ -90,11 +112,14 @@ pub(crate) async fn detect(
             .map(str::to_owned)
             .collect()
     };
-    if ids.is_empty() || ids.len() > 50 {
+    if !all_vehicles && (ids.is_empty() || ids.len() > 50) {
         return Err(error(
             StatusCode::BAD_REQUEST,
-            "Provide 1 to 50 comma-separated vehicle IDs",
+            "Provide all or 1 to 50 comma-separated vehicle IDs",
         ));
+    }
+    if all_vehicles {
+        ids.sort_unstable();
     }
     let selected_day = request.date.as_deref().map(api::day).transpose()?;
     let minimum = request.min_trip_km.unwrap_or(1.0);
@@ -131,7 +156,6 @@ pub(crate) async fn detect(
         }
     }
 
-    let gps_collection = db.collection::<Document>("gps_points");
     let vehicle_collection = db.collection::<Document>("vehicles");
     let mut summary = DetectTripsResponse {
         total_trips_detected: 0,
@@ -143,7 +167,9 @@ pub(crate) async fn detect(
         vehicles: vec![],
     };
 
+    let total = ids.len();
     for vehicle_id in ids {
+        progress(&summary, total);
         let mut vehicle_result = VehicleDetectionResult {
             vehicle_id: vehicle_id.clone(),
             status: "failed".into(),
@@ -185,7 +211,9 @@ pub(crate) async fn detect(
                 ],
             );
         }
-        let cursor = gps_collection.find(gps_filter).await;
+        let cursor = gps_collection.find(gps_filter)
+            .projection(doc! {"_id": 0, "timestamp": 1, "latitude": 1, "longitude": 1})
+            .await;
         let mut cursor = match cursor {
             Ok(c) => c,
             Err(e) => {
@@ -194,7 +222,6 @@ pub(crate) async fn detect(
                 continue;
             }
         };
-        let mut exceeded = false;
         let mut db_error: Option<String> = None;
         loop {
             match cursor.try_next().await {
@@ -217,10 +244,6 @@ pub(crate) async fn detect(
                         continue;
                     }
                     points.push((ts, api::gps_point(&vehicle_id, ts, lat, lon)));
-                    if points.len() > 100_000 {
-                        exceeded = true;
-                        break;
-                    }
                 }
                 Ok(None) => break,
                 Err(e) => {
@@ -229,12 +252,8 @@ pub(crate) async fn detect(
                 }
             }
         }
-        if exceeded || db_error.is_some() {
-            vehicle_result.details = if exceeded {
-                "More than 100000 GPS points; process in smaller date windows".into()
-            } else {
-                format!("Mongo cursor failed: {}", db_error.unwrap_or_default())
-            };
+        if let Some(error) = db_error {
+            vehicle_result.details = format!("Mongo cursor failed: {error}");
             summary.vehicles.push(vehicle_result);
             continue;
         }
@@ -262,6 +281,7 @@ pub(crate) async fn detect(
                         .total_cmp(&b["longitude"].as_f64().unwrap())
                 })
         });
+        let point_count = points.len();
         let points: Vec<_> = points.into_iter().map(|(_, point)| point).collect();
         let mut config_json: Value = serde_json::to_value(&config)
             .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -281,6 +301,10 @@ pub(crate) async fn detect(
             "min_trip_km": minimum,
             "protected_intervals": intervals,
         });
+        let snapshot = api::fingerprint(&[&payload["points"].to_string()]);
+        let input = serde_json::to_vec(&payload)
+            .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        drop(payload);
 
         let python = std::env::var("PYTHON_BIN")
             .or_else(|_| std::env::var("PYTHON_COMMAND"))
@@ -302,18 +326,16 @@ pub(crate) async fn detect(
                 continue;
             }
         };
-        let input = serde_json::to_vec(&payload)
-            .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let write_result = match child.stdin.take() {
             Some(mut stdin) => stdin.write_all(&input).await,
             None => Err(std::io::Error::other("Python stdin unavailable")),
         };
+        drop(input);
         if let Err(e) = write_result {
             vehicle_result.details = format!("Cannot send GPS to Python: {e}");
             summary.vehicles.push(vehicle_result);
             continue;
         }
-        // This is an MVP synchronous request. A worker queue is better for large fleets.
         let output = match tokio::time::timeout(
             std::time::Duration::from_secs(90),
             child.wait_with_output(),
@@ -363,8 +385,9 @@ pub(crate) async fn detect(
         vehicle_result.threshold_minutes =
             detected.get("threshold_minutes").and_then(Value::as_f64);
         summary.total_trips_detected += trips.len();
+        progress(&summary, total);
+        let mut last_update = std::time::Instant::now();
 
-        let snapshot = api::fingerprint(&[&payload["points"].to_string()]);
         let documents = trips
             .iter()
             .map(|trip| {
@@ -393,6 +416,14 @@ pub(crate) async fn detect(
                     vehicle_result.trips_saved += 1;
                     vehicle_result.trip_ids.push(trip_id);
                     summary.total_trips_saved += 1;
+                    summary.total_inserted += usize::from(inserted);
+                    summary.total_updated += usize::from(updated);
+                    if vehicle_result.trips_saved == vehicle_result.trips_detected
+                        || last_update.elapsed().as_millis() >= 200
+                    {
+                        progress(&summary, total);
+                        last_update = std::time::Instant::now();
+                    }
                 }
                 Err(e) => vehicle_result
                     .details
@@ -412,7 +443,7 @@ pub(crate) async fn detect(
         if vehicle_result.details.is_empty() {
             vehicle_result.details = format!(
                 "{} raw GPS points, {} valid trips, {} skipped segments",
-                payload["points"].as_array().map_or(0, Vec::len),
+                point_count,
                 vehicle_result.trips_detected,
                 detected["skipped"].as_array().map_or(0, Vec::len)
             );
@@ -420,11 +451,10 @@ pub(crate) async fn detect(
         summary.vehicles.push(vehicle_result);
     }
     for vehicle in &summary.vehicles {
-        summary.total_inserted += vehicle.inserted;
-        summary.total_updated += vehicle.updated;
         summary.total_skipped += vehicle.skipped;
         summary.total_superseded += vehicle.superseded;
     }
+    progress(&summary, total);
     Ok(Json(summary))
 }
 
@@ -436,6 +466,7 @@ async fn reconcile_scope(
     let trips = db.collection::<Document>("trips");
     let mut stale = doc! {
         "vehicle_id": &result.vehicle_id, "status": {"$ne": "superseded"},
+        "ticket_split_generated": {"$ne": true},
         "trip_id": {"$nin": &result.trip_ids}
     };
     if let Some(day) = day {
@@ -463,7 +494,7 @@ async fn reconcile_scope(
         }, "$unset": {"request_hash": "", "route": "", "cost_by_currency": "", "error": ""}}).await?;
         result.superseded = write.modified_count;
         let retired = trips.distinct("trip_id", doc! {
-            "vehicle_id": &result.vehicle_id, "status": "superseded"
+            "vehicle_id": &result.vehicle_id, "status": "superseded", "ticket_split_replaced": {"$ne": true}
         }).await?;
         if !retired.is_empty() {
             db.collection::<Document>("tolls").delete_many(doc! {"trip_id": {"$in": retired}}).await?;
@@ -550,6 +581,12 @@ async fn save_trip(
     let trips = db.collection::<Document>("trips");
     let key = doc! {"trip_id": trip_id};
     let existing = trips.find_one(key.clone()).await?;
+    if let Some(previous) = existing.as_ref().filter(|trip| trip.get_bool("ticket_split_replaced") == Ok(true)) {
+        if previous.get("source_hash") == stored.get("source_hash") {
+            return Ok((false, false));
+        }
+        return Err(mongodb::error::Error::custom("GPS changed for a source trip already published by ticket-aware splitting"));
+    }
     let same_source = existing.as_ref().is_some_and(|previous| {
         previous.get_str("source_hash").ok() == stored.get_str("source_hash").ok()
             && previous.get_str("status").ok() != Some("superseded")

@@ -119,26 +119,6 @@ async fn calculate_group(
         .collect::<String>();
     let responses = db.collection::<Document>("api_responses");
 
-    let cache_filter = doc! {
-        "vehicle_id": vehicle_id,
-        "date": day,
-        "gps_hash": &hash
-    };
-
-    // Avoid repeating a successful request for the same GPS data.
-    match responses.find_one(cache_filter.clone()).await {
-        Ok(Some(_)) => {
-            result.status = "cached".to_string();
-            result.details = "Already calculated".to_string();
-            return (false, result);
-        }
-        Ok(None) => {}
-        Err(e) => {
-            result.details = format!("Cache lookup failed: {e}");
-            return (false, result);
-        }
-    }
-
     // Use the vehicle configuration already imported into MongoDB.
     let vehicles = db.collection::<Document>("vehicles");
 
@@ -151,9 +131,9 @@ async fn calculate_group(
     };
 
     // Adapt these field names if vehicles.csv uses a different schema.
-    let vehicle_type = vehicle
+    let vehicle_type = crate::vehicle_settings::configured_class(&vehicle).map(Ok).unwrap_or_else(|| vehicle
         .get_str("vehicle_type")
-        .or_else(|_| vehicle.get_str("type"));
+        .or_else(|_| vehicle.get_str("type")));
 
     let vehicle_type = match vehicle_type {
         Ok(t) if !t.trim().is_empty() => t,
@@ -162,6 +142,22 @@ async fn calculate_group(
             return (false, result);
         }
     };
+
+    let revision = vehicle.get_str("toll_config_revision").ok();
+    let cache_filter = doc! {"vehicle_id": vehicle_id, "date": day, "gps_hash": &hash,
+        "vehicle_type": vehicle_type, "toll_config_revision": revision};
+    match responses.find_one(cache_filter).await {
+        Ok(Some(_)) => {
+            result.status = "cached".to_string();
+            result.details = "Already calculated".to_string();
+            return (false, result);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            result.details = format!("Cache lookup failed: {e}");
+            return (false, result);
+        }
+    }
 
     let vehicle_config = json!({
         "type": vehicle_type
@@ -242,6 +238,7 @@ async fn calculate_group(
         "date": day,
         "gps_hash": &hash,
         "vehicle_type": vehicle_type,
+        "toll_config_revision": revision,
         "response": body,
         "created_at": mongodb::bson::DateTime::now()
     };

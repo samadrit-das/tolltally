@@ -97,9 +97,9 @@ class MockTollGuru(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def check_lambda(binary, env, log):
+def check_lambda(binary, env, log, expected_status):
     responses = Queue()
-    paths = iter(["/api/processing/status", "/api/trips/missing"])
+    paths = iter(["/api/processing/status", "/api/trips/missing", "/api/processing/jobs/events"])
 
     class RuntimeApi(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -146,10 +146,12 @@ def check_lambda(binary, env, log):
             try:
                 path, first = responses.get(timeout=25)
                 assert path.endswith("/response") and first["statusCode"] == 200, first
-                assert json.loads(first["body"])["trips_detected"] == 2, first
+                assert json.loads(first["body"]) == expected_status, first
                 path, second = responses.get(timeout=10)
                 assert path.endswith("/response") and second["statusCode"] == 404, second
                 assert json.loads(second["body"])["error"]["code"] == "NOT_FOUND", second
+                path, third = responses.get(timeout=10)
+                assert path.endswith("/response") and third["statusCode"] == 503, third
             except Empty:
                 raise RuntimeError("Lambda Runtime API did not receive a response") from None
         finally:
@@ -158,6 +160,17 @@ def check_lambda(binary, env, log):
                 process.wait(timeout=10)
             runtime.shutdown()
     print("PASS Lambda HTTP v2 request and JSON error through the local Runtime API")
+
+
+def read_job_event(stream):
+    event = None
+    for line in stream:
+        if line.startswith(b"event:"):
+            event = line.partition(b":")[2].strip()
+        if line.startswith(b"data:"):
+            assert event == b"jobs", event
+            return json.loads(line.partition(b":")[2])
+    raise AssertionError("Job stream closed before it sent a snapshot")
 
 
 def free_port():
@@ -298,15 +311,23 @@ def exercise(base, files, database, container, debug, migrate, sample_dir=None, 
     legacy = post("/api/tollguru/calculate", {**selection, "max_calls": 1})
     assert legacy["api_calls"] == 0 and legacy["results"][0]["status"] == "cached", legacy
     if check_worker:
-        job_id = post("/api/processing/jobs", {"vehicles": FIRST}, 202)["id"]
-        for _ in range(100):
-            job = next(row for row in get("/api/processing/jobs") if row["id"] == job_id)
-            if job["status"] not in ("queued", "running"):
-                break
-            time.sleep(0.1)
-        assert (job["status"], job["processed"], job["failed"]) == ("completed", 1, 0), job
+        stream_url = f"{base}/api/processing/jobs/events"
+        stream_request = Request(stream_url, headers={"Origin": "http://localhost:3000"})
+        with urlopen(stream_request, timeout=12) as stream:
+            assert stream.headers.get_content_type() == "text/event-stream"
+            assert stream.headers["Access-Control-Allow-Origin"] == "http://localhost:3000"
+            assert read_job_event(stream) == []
+            job_id = post("/api/processing/jobs", {"vehicles": FIRST}, 202)["id"]
+            for _ in range(10):
+                job = next(row for row in read_job_event(stream) if row["id"] == job_id)
+                if job["status"] not in ("queued", "running"):
+                    break
+            assert (job["status"], job["processed"], job["failed"]) == ("completed", 1, 0), job
+        with urlopen(stream_request, timeout=12) as stream:
+            assert read_job_event(stream) == get("/api/processing/jobs") == [job]
         job_csv = get(f"/api/processing/jobs/{job_id}/report")
         assert trip_id.encode() in job_csv and b"true" in job_csv, job_csv
+        print("PASS live worker SSE, terminal counts, reconnect snapshot and report")
     print("PASS mixed timestamps, deterministic trip persistence, HTTP 500 retry, ticket events, and cache reuse")
 
     assert get(f"/vehicles/{FIRST}")["latest_gps_timestamp"] == f"{DAY}T10:13:00.000Z"
@@ -448,7 +469,9 @@ def main():
                     assert "test-only" not in json.dumps(event)
                     print("PASS TollGuru failure request and response logging")
                     if args.lambda_binary:
-                        check_lambda(args.lambda_binary, env, log)
+                        with urlopen(f"{base}/api/processing/status", timeout=5) as response:
+                            expected_status = json.load(response)
+                        check_lambda(args.lambda_binary, env, log, expected_status)
                 finally:
                     server.terminate()
                     server.wait(timeout=10)

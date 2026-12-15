@@ -15,7 +15,7 @@ export const metadata: Metadata = {
     template: '%s · TollTally',
   },
   description:
-    'Track fleet toll expense, GPS-derived trips, vehicle utilization, and toll intelligence in one place.',
+    'Explore fleet toll expenses, GPS-derived trips, and vehicle utilization.',
 };
 
 export const viewport: Viewport = {

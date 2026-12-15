@@ -1,0 +1,19 @@
+services:
+  mongodb:
+    command: ["mongod", "--replSet", "tolltally-rs", "--bind_ip_all"]
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - >-
+          if (db.hello().setName && db.hello().isWritablePrimary) quit(0);
+          try { rs.status(); } catch (e) {
+            if (e.codeName === 'NotYetInitialized')
+              rs.initiate({_id:'tolltally-rs',members:[{_id:0,host:'mongodb:27017'}]});
+          }
+          quit(1);
+  backend:
+    environment:
+      MONGO_URI: mongodb://mongodb:27017/?replicaSet=tolltally-rs

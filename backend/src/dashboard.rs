@@ -25,10 +25,13 @@ pub struct Filters {
     #[serde(alias = "pageSize")]
     pub limit: Option<u32>,
     pub sort: Option<String>,
+    pub configuration: Option<bool>,
+    pub charged: Option<bool>,
+    pub bookmarked: Option<bool>,
 }
 
 impl Filters {
-    fn matches(&self) -> Result<Document, Error> {
+    pub(crate) fn matches(&self) -> Result<Document, Error> {
         let mut filter = Document::new();
         if let Some(vehicle) = &self.vehicle {
             if vehicle.is_empty() || vehicle.len() > 128 {
@@ -54,7 +57,7 @@ impl Filters {
         Ok(filter)
     }
 
-    fn pagination(&self) -> Result<(i64, i64, i32), Error> {
+    pub(crate) fn pagination(&self) -> Result<(i64, i64, i32), Error> {
         let (page, limit) = (self.page.unwrap_or(1), self.limit.unwrap_or(50));
         if page == 0 || !(1..=200).contains(&limit) {
             return Err(api::bad(
@@ -68,9 +71,23 @@ impl Filters {
         };
         Ok((i64::from(page), i64::from(limit), sort))
     }
+
+    fn trip_matches(&self) -> Result<Document, Error> {
+        let mut filter = self.matches()?;
+        if self.bookmarked == Some(true) {
+            filter.insert("bookmarked", true);
+        }
+        if self.charged == Some(true) {
+            filter.insert("$and", vec![doc! {"status": "completed", "$or": [
+                {"toll_cost": {"$gt": 0}},
+                {"cost_by_currency": {"$elemMatch": {"cost": {"$gt": 0}}}},
+            ]}]);
+        }
+        Ok(filter)
+    }
 }
 
-fn plain(value: Bson) -> Value {
+pub(crate) fn plain(value: Bson) -> Value {
     match value {
         Bson::DateTime(date) => api::timestamp(&Bson::DateTime(date)).map_or(Value::Null, |date| {
             json!(date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
@@ -93,7 +110,7 @@ fn rows(document: &Document, key: &str) -> Value {
     ))
 }
 
-async fn aggregate(
+pub(crate) async fn aggregate(
     db: &Database,
     collection: &str,
     pipeline: Vec<Document>,
@@ -107,22 +124,41 @@ async fn aggregate(
         .map_err(api::internal)
 }
 
-fn as_date(input: Bson) -> Document {
+pub(crate) fn as_date(input: Bson) -> Document {
     doc! {"$convert": {"input": input, "to": "date", "onError": null, "onNull": null}}
 }
 
-fn trip_dates() -> Document {
-    let start = as_date(Bson::String("$start".into()));
-    let end = as_date(Bson::String("$end".into()));
+pub(crate) fn trip_dates() -> Document {
+    let start = as_date(doc! {"$ifNull": ["$start_time", "$start"]}.into());
+    let end = as_date(doc! {"$ifNull": ["$end_time", "$end"]}.into());
     doc! {"$set": {
-        "start_time": {"$ifNull": ["$start_time", start.clone()]},
-        "end_time": {"$ifNull": ["$end_time", end]},
+        "start_time": start.clone(),
+        "end_time": end,
         "date": {"$ifNull": ["$date", {"$dateToString": {"format": "%Y-%m-%d", "date": start, "timezone": "UTC"}}]},
     }}
 }
 
 fn trip_list_projection() -> Document {
-    doc! {"$project": {"_id": 0, "gps_csv": 0, "source_hash": 0, "request_hash": 0, "route": 0}}
+    doc! {"$project": {"_id": 0, "gps_csv": 0, "source_hash": 0, "request_hash": 0, "route": 0, "route_geometry": 0, "toll_config_revision": 0}}
+}
+
+pub(crate) fn trip_scope(filter: Document) -> Vec<Document> {
+    let mut indexed = filter.clone();
+    if let Some(date) = indexed.remove("date") {
+        indexed.insert("$or", vec![doc! {"date": date}, doc! {"date": Bson::Null}]);
+    }
+    vec![doc! {"$match": indexed}, doc! {"$project": {"gps_csv": 0, "route": 0, "route_geometry": 0}}, trip_dates(), doc! {"$match": filter}]
+}
+
+fn public_trip_fields() -> Document {
+    doc! {"$set": {
+        "bookmarked": {"$ifNull": ["$bookmarked", false]},
+        "toll_count": {"$cond": [{"$eq": ["$status", "completed"]}, {"$ifNull": ["$toll_count", null]}, null]},
+        "toll_cost": {"$cond": [{"$eq": ["$status", "completed"]}, {"$ifNull": ["$toll_cost", null]}, null]},
+        "currency": {"$cond": [{"$eq": ["$status", "completed"]}, {"$ifNull": ["$currency", null]}, null]},
+        "cost_by_currency": {"$cond": [{"$eq": ["$status", "completed"]}, "$cost_by_currency", "$$REMOVE"]},
+        "toll_price_range": {"$cond": [{"$eq": ["$status", "completed"]}, "$toll_price_range", "$$REMOVE"]},
+    }}
 }
 
 pub fn canonical_tolls() -> [Document; 3] {
@@ -186,12 +222,14 @@ async fn page(
     filters: &Filters,
     time: &str,
     id: &str,
-    projection: Document,
+    item_stages: Vec<Document>,
 ) -> Result<Json<Value>, Error> {
     let (page, limit, direction) = filters.pagination()?;
+    let mut items = vec![doc! {"$sort": {time: direction, id: direction}},
+        doc! {"$skip": (page - 1) * limit}, doc! {"$limit": limit}];
+    items.extend(item_stages);
     pipeline.push(doc! {"$facet": {
-        "items": [{"$sort": {time: direction, id: direction}},
-            {"$skip": (page - 1) * limit}, {"$limit": limit}, projection],
+        "items": items,
         "count": [{"$count": "total"}]
     }});
     let mut result = aggregate(db, collection, pipeline)
@@ -206,7 +244,7 @@ async fn page(
 }
 
 async fn trip_list(db: Database, filters: Filters) -> Result<Json<Value>, Error> {
-    let mut filter = filters.matches()?;
+    let mut filter = filters.trip_matches()?;
     filter.insert(
         "status",
         match filters.status.as_deref() {
@@ -215,20 +253,31 @@ async fn trip_list(db: Database, filters: Filters) -> Result<Json<Value>, Error>
             Some(_) => return Err(api::bad("Unknown trip status")),
         },
     );
-    let prefilter = filter.get("vehicle_id").map(|id| doc! {"vehicle_id": id});
-    let mut pipeline: Vec<_> = prefilter
-        .into_iter()
-        .map(|filter| doc! {"$match": filter})
-        .collect();
-    pipeline.extend([trip_dates(), doc! {"$match": filter}]);
+    let mut items = crate::vehicle_settings::toll_staleness().to_vec();
+    items.extend([
+        public_trip_fields(),
+        doc! {"$lookup": {
+            "from": "tolls", "localField": "trip_id", "foreignField": "trip_id",
+            "let": {"hash": {"$cond": [{"$eq": ["$status", "completed"]}, "$request_hash", null]}},
+            "pipeline": [
+                {"$match": {"request_hash": {"$type": "string"}, "charge": {"$type": "number"},
+                    "currency": {"$type": "string"}, "$expr": {"$eq": ["$request_hash", "$$hash"]}}},
+                {"$group": {"_id": "$currency", "min": {"$min": "$charge"}, "max": {"$max": "$charge"}}},
+                {"$sort": {"_id": 1}},
+                {"$project": {"_id": 0, "currency": "$_id", "min": 1, "max": 1}},
+            ],
+            "as": "toll_charge_ranges",
+        }},
+        trip_list_projection(),
+    ]);
     page(
         &db,
         "trips",
-        pipeline,
+        trip_scope(filter),
         &filters,
         "start_time",
         "trip_id",
-        trip_list_projection(),
+        items,
     )
     .await
 }
@@ -249,6 +298,27 @@ pub async fn vehicle_trips(
     trip_list(db, filters).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TripBookmark {
+    bookmarked: bool,
+}
+
+pub async fn bookmark_trip(
+    State(db): State<Database>,
+    Path(id): Path<String>,
+    Json(bookmark): Json<TripBookmark>,
+) -> Result<Json<Value>, Error> {
+    let result = db.collection::<Document>("trips").update_one(
+        doc! {"trip_id": id, "status": {"$ne": "superseded"}},
+        doc! {"$set": {"bookmarked": bookmark.bookmarked}},
+    ).await.map_err(api::internal)?;
+    if result.matched_count == 0 {
+        return Err(api::not_found("Trip does not exist"));
+    }
+    Ok(Json(json!({"bookmarked": bookmark.bookmarked})))
+}
+
 pub async fn tolls(
     State(db): State<Database>,
     Query(filters): Query<Filters>,
@@ -262,7 +332,7 @@ pub async fn tolls(
         &filters,
         "timestamp",
         "toll_id",
-        doc! {"$project": {"_id": 0}},
+        vec![doc! {"$project": {"_id": 0}}],
     )
     .await
 }
@@ -284,36 +354,50 @@ pub async fn trip(
     State(db): State<Database>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Error> {
-    let mut trip = aggregate(
-        &db,
-        "trips",
-        vec![
-            doc! {"$match": {"trip_id": &id, "status": {"$ne": "superseded"}}},
-            trip_dates(),
-            doc! {"$project": {"_id": 0, "source_hash": 0}},
-        ],
-    )
+    let mut stages = vec![doc! {"$match": {"trip_id": &id, "status": {"$ne": "superseded"}}},
+        trip_dates(), public_trip_fields(), doc! {"$project": {"_id": 0, "source_hash": 0}}];
+    stages.extend(crate::vehicle_settings::toll_staleness());
+    let mut trip = aggregate(&db, "trips", stages)
     .await?
     .pop()
     .ok_or_else(|| api::not_found("Trip does not exist"))?;
-    let tolls = if let Some(Bson::String(hash)) = trip.remove("request_hash") {
-        aggregate(
+    trip.remove("toll_config_revision");
+    let tolls = if let Some(Bson::String(hash)) = trip.remove("request_hash").filter(|_| trip.get_str("status").ok() == Some("completed")) {
+        let mut events = aggregate(
             &db,
             "tolls",
             vec![
-                doc! {"$match": {"trip_id": &id, "request_hash": hash}},
+                doc! {"$match": {"trip_id": &id, "request_hash": &hash}},
                 doc! {"$sort": {"event_number": 1}},
                 doc! {"$project": {"_id": 0, "request_hash": 0}},
             ],
         )
-        .await?
+        .await?;
+        if events.iter().any(|event| !event.contains_key("payment_rates")) {
+            let cached = db.collection::<Document>("api_responses").find_one(doc! {"trip_id": &id, "request_hash": &hash})
+                .projection(doc! {"response": 1}).await.map_err(api::internal)?;
+            if let Some(body) = cached.as_ref().and_then(|row| row.get_str("response").ok()) {
+                if let Some(range) = crate::trip_tolls::stored_payment_details(&trip, &hash, body, &mut events) {
+                    trip.insert("toll_price_range", range);
+                }
+            }
+        }
+        events
     } else {
         vec![]
     };
-    let coordinates = trip
-        .remove("gps_csv")
-        .and_then(|csv| crate::trip_tolls::coordinates(csv.as_str()?).ok())
-        .unwrap_or_default();
+    let stored_shape = trip.remove("route_geometry").as_ref().and_then(shape_coordinates)
+        .or_else(|| shape_coordinates(trip.get_document("route").ok()?.get("geometry")?));
+    if let Some(route) = trip.remove("route") {
+        if let Some(polyline) = route.as_document().and_then(|route| route.get_str("polyline").ok()) {
+            trip.insert("route", doc! {"polyline": polyline});
+        }
+    }
+    let trace = trip.remove("gps_csv");
+    let coordinates = match stored_shape.or_else(|| crate::trip_tolls::coordinates(trace.as_ref()?.as_str()?).ok()) {
+        Some(points) => points,
+        None => trip_gps(&db, &trip).await?,
+    };
     let mut result = plain(trip.into());
     result["tolls"] = plain(Bson::Array(tolls.into_iter().map(Bson::Document).collect()));
     result["start_coordinates"] = json!(coordinates.first());
@@ -324,6 +408,34 @@ pub async fn trip(
         json!({"type": "LineString", "coordinates": coordinates})
     };
     Ok(Json(result))
+}
+
+fn valid_position(lng: f64, lat: f64) -> Option<[f64; 2]> {
+    ((-180.0..=180.0).contains(&lng) && (-90.0..=90.0).contains(&lat)).then_some([lng, lat])
+}
+
+fn shape_coordinates(shape: &Bson) -> Option<Vec<[f64; 2]>> {
+    let shape = shape.as_document()?;
+    if shape.get_str("type").ok()? != "LineString" { return None; }
+    let points: Vec<_> = shape.get_array("coordinates").ok()?.iter().map(|row| {
+        let coords = row.as_array()?;
+        valid_position(api::number(coords.first())?, api::number(coords.get(1))?)
+    }).collect::<Option<_>>()?;
+    (points.len() >= 2).then_some(points)
+}
+
+async fn trip_gps(db: &Database, trip: &Document) -> Result<Vec<[f64; 2]>, Error> {
+    let (Ok(vehicle), Ok(start), Ok(end)) = (trip.get_str("vehicle_id"), trip.get_datetime("start_time"), trip.get_datetime("end_time")) else {
+        return Ok(vec![]);
+    };
+    let interval = doc! {"$gte": *start, "$lte": *end};
+    let rows = aggregate(db, "gps_points", vec![
+        doc! {"$match": {"vehicle_id": vehicle, "$or": [{"timestamp_utc": &interval}, {"timestamp_utc": null}]}},
+        doc! {"$project": {"latitude": 1, "longitude": 1, "time": {"$ifNull": ["$timestamp_utc", as_date("$timestamp".into())]}}},
+        doc! {"$match": {"time": interval}}, doc! {"$sort": {"time": 1, "_id": 1}},
+    ]).await?;
+    let points: Vec<_> = rows.into_iter().filter_map(|row| valid_position(api::number(row.get("longitude"))?, api::number(row.get("latitude"))?)).collect();
+    Ok(if points.len() >= 2 { points } else { vec![] })
 }
 
 pub async fn summary(
@@ -478,7 +590,47 @@ pub async fn vehicles(
     State(db): State<Database>,
     Query(filters): Query<Filters>,
 ) -> Result<Json<Value>, Error> {
+    if filters.configuration == Some(true) {
+        let mut filter = filters.matches()?;
+        filter.remove("date");
+        let rows = aggregate(&db, "vehicles", vec![doc! {"$match": filter}, doc! {"$sort": {"vehicle_id": 1}}, doc! {"$project": {"_id": 0, "toll_config_revision": 0}}]).await?;
+        return Ok(Json(json!(rows.into_iter().map(config_value).collect::<Vec<_>>())));
+    }
     Ok(Json(json!(vehicle_rows(&db, filters).await?)))
+}
+
+pub(crate) fn config_value(document: Document) -> Value {
+    let class = crate::vehicle_settings::configured_class(&document);
+    let mut value = plain(document.into());
+    if let Some(kind) = ["vehicle_type", "type", "vehicle_class", "class"].iter().find_map(|key| value[*key].as_str()) {
+        value["vehicle_type"] = json!(kind);
+    }
+    let axles = ["axle_count", "axles", "number_of_axles"].iter().find_map(|key| {
+        value[*key].as_u64().or_else(|| value[*key].as_str()?.parse().ok()).filter(|count| *count > 0)
+    }).or_else(|| class.and_then(|kind| crate::vehicle_settings::CLASSES.iter().find(|(label, _)| *label == kind).map(|(_, n)| *n as u64)));
+    value["axle_count"] = json!(axles);
+    if let Some(class) = class {
+        value["tollguru_type"] = json!(class);
+    }
+    value
+}
+
+pub(crate) async fn vehicle_config(db: &Database, id: &str) -> Result<Value, Error> {
+    Filters { vehicle: Some(id.into()), ..Filters::default() }.matches()?;
+    let row = db.collection::<Document>("vehicles").find_one(doc! {"vehicle_id": id})
+        .projection(doc! {"_id": 0, "toll_config_revision": 0}).await.map_err(api::internal)?
+        .ok_or_else(|| api::not_found("Vehicle does not exist"))?;
+    let gps = db.collection::<Document>("gps_points");
+    let canonical = gps.find_one(doc! {"vehicle_id": id, "timestamp_utc": {"$type": "date"}})
+        .sort(doc! {"timestamp_utc": -1}).projection(doc! {"timestamp_utc": 1});
+    let legacy = aggregate(db, "gps_points", vec![doc! {"$match": {"vehicle_id": id, "timestamp_utc": null}},
+        doc! {"$group": {"_id": null, "last": {"$max": as_date("$timestamp".into())}}}]);
+    let (canonical, legacy) = tokio::try_join!(async { canonical.await.map_err(api::internal) }, legacy)?;
+    let latest = [canonical.as_ref().and_then(|row| row.get("timestamp_utc")), legacy.first().and_then(|row| row.get("last"))]
+        .into_iter().flatten().filter_map(api::timestamp).max();
+    let mut value = config_value(row);
+    value["latest_gps_timestamp"] = json!(latest.map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)));
+    Ok(value)
 }
 
 pub async fn vehicle(
@@ -486,6 +638,9 @@ pub async fn vehicle(
     Path(id): Path<String>,
     Query(mut filters): Query<Filters>,
 ) -> Result<Json<Value>, Error> {
+    if filters.configuration == Some(true) {
+        return Ok(Json(vehicle_config(&db, &id).await?));
+    }
     filters.vehicle = Some(id);
     vehicle_rows(&db, filters)
         .await?
@@ -505,7 +660,7 @@ pub async fn reports(
         &filters,
         "created_at",
         "_id",
-        doc! {"$project": {"_id": 0}},
+        vec![doc! {"$project": {"_id": 0}}],
     )
     .await
 }
@@ -592,7 +747,7 @@ pub async fn export_trips(
         vec![
             doc! {"$match": {"status": "completed"}},
             trip_dates(),
-            doc! {"$match": filters.matches()?},
+            doc! {"$match": filters.trip_matches()?},
             doc! {"$sort": {"vehicle_id": 1, "start_time": 1, "trip_id": 1}},
             trip_list_projection(),
         ],

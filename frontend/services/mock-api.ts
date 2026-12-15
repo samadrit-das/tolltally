@@ -102,15 +102,18 @@ function persistDemo(): void {
 
 /** Applies persisted demo changes (edits, created vehicles, resolved flags) over the seeded dataset. */
 function snapshot(): Snapshot {
-  const { createdVehicles, vehicleEdits, resolvedTripIds } = demo();
+  const { createdVehicles, vehicleEdits, resolvedTripIds, bookmarkedTripIds } = demo();
   const resolved = new Set(resolvedTripIds);
+  const bookmarked = new Set(bookmarkedTripIds);
   const vehicles = [...base().vehicles, ...createdVehicles].map((vehicle) => ({
     ...vehicle,
     ...vehicleEdits[vehicle.id],
   }));
-  const trips = base().trips.map((trip): TripRecord =>
-    resolved.has(trip.id) && trip.status === 'flagged' ? { ...trip, status: 'completed', flagReason: null } : trip,
-  );
+  const trips = base().trips.map((trip): TripRecord => ({
+    ...trip,
+    ...(resolved.has(trip.id) && trip.status === 'flagged' ? { status: 'completed', flagReason: null } : {}),
+    bookmarked: bookmarked.has(trip.id),
+  }));
   const tolls = base().tolls.map((toll): MockToll =>
     resolved.has(toll.tripId) && toll.status === 'uncertain' ? { ...toll, status: 'calculated' } : toll,
   );
@@ -179,6 +182,8 @@ const TRIP_SORT: Record<TripSortKey, (trip: TripRecord) => number> = {
 
 function filterTrips(s: Snapshot, filters: TripFilters): TripRecord[] {
   return scopedTrips(s, filters).filter((trip) => {
+    if (filters.charged && (trip.status !== 'completed' || trip.tollCost <= 0)) return false;
+    if (filters.bookmarked && !trip.bookmarked) return false;
     if (filters.status && filters.status !== 'all' && trip.status !== filters.status) return false;
     if (filters.minCost !== undefined && trip.tollCost < filters.minCost) return false;
     if (filters.maxCost !== undefined && trip.tollCost > filters.maxCost) return false;
@@ -803,7 +808,7 @@ export const mockApi: TollTallyAPI = {
 
   async getTripSummary(filters = {}) {
     await wait(READ_LATENCY_MS);
-    const trips = scopedTrips(snapshot(), filters);
+    const trips = filterTrips(snapshot(), filters);
     return {
       totalTrips: trips.length,
       totalDistanceKm: roundKm(trips.reduce((sum, trip) => sum + trip.distanceKm, 0)),
@@ -830,6 +835,18 @@ export const mockApi: TollTallyAPI = {
       tolls,
       warnings: warningsFor(record, uncertainTolls),
     };
+  },
+
+  async setTripBookmark(id, bookmarked) {
+    await wait(WRITE_LATENCY_MS);
+    if (!snapshot().tripById.has(id)) throw new Error('Trip not found.');
+    const state = demo();
+    const ids = new Set(state.bookmarkedTripIds);
+    if (bookmarked) ids.add(id);
+    else ids.delete(id);
+    state.bookmarkedTripIds = [...ids];
+    persistDemo();
+    return { bookmarked };
   },
 
   async getFlaggedTrips(filters = {}) {
@@ -895,14 +912,14 @@ export const mockApi: TollTallyAPI = {
     );
   },
 
-  async importVehicles(file, onProgress): Promise<ImportResult> {
+  async importVehicles(file): Promise<ImportResult> {
     const startedAt = new Date().toISOString();
     if (!file.name.toLowerCase().endsWith('.csv')) throw new Error('Vehicle imports must be a .csv file.');
     const parsed = parseVehicleCsv(
       await file.text(),
       new Set(snapshot().vehicles.map((vehicle) => vehicle.licensePlate).filter((plate): plate is string => !!plate)),
     );
-    await runPipeline(onProgress);
+    await runPipeline();
 
     for (const input of parsed.valid) {
       const vehicle: Vehicle = {
@@ -938,7 +955,7 @@ export const mockApi: TollTallyAPI = {
     return { job };
   },
 
-  async importGps(file, onProgress): Promise<ImportResult> {
+  async importGps(file): Promise<ImportResult> {
     const startedAt = new Date().toISOString();
     if (!file.name.toLowerCase().endsWith('.parquet')) throw new Error('GPS imports must be a .parquet file.');
     if (file.size === 0) throw new Error('The selected file is empty.');
@@ -961,7 +978,7 @@ export const mockApi: TollTallyAPI = {
           ]
         : [];
 
-    await runPipeline(onProgress);
+    await runPipeline();
     const job = makeJob({
       kind: 'gps',
       fileName: file.name,

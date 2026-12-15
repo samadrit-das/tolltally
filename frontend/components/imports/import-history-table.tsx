@@ -53,6 +53,7 @@ export function ImportHistoryTable() {
                     <TableHead>Job</TableHead>
                     <TableHead>Status</TableHead>
                     <TableHead className="text-right">Valid / total</TableHead>
+                    {isHttpMode && <TableHead className="text-right">Inserted</TableHead>}
                     <TableHead className="text-right">{isHttpMode ? 'Duplicates' : 'Trips'}</TableHead>
                     <TableHead className="text-right">{isHttpMode ? 'Rejected' : 'Tolls'}</TableHead>
                     <TableHead>Started</TableHead>
@@ -89,13 +90,14 @@ function ImportRow({ job }: { job: ImportJob }) {
         <TableCell className="text-right tabular-nums">
           {formatInteger(counts.validRecords)} / {formatInteger(counts.totalRecords)}
         </TableCell>
+        {isHttpMode && <TableCell className="text-right tabular-nums">{formatInteger(job.storedCounts?.inserted ?? null)}</TableCell>}
         <TableCell className="text-right tabular-nums">{formatInteger(isHttpMode ? counts.duplicateRecords : counts.tripsCreated)}</TableCell>
         <TableCell className="text-right tabular-nums">{formatInteger(isHttpMode ? counts.invalidRecords : counts.tollsGenerated)}</TableCell>
         <TableCell className="whitespace-nowrap">{formatDateTime(job.startedAt)}</TableCell>
       </TableRow>
       {job.issues.length > 0 || job.storedCounts ? (
         <TableRow>
-          <TableCell colSpan={6}>
+          <TableCell colSpan={isHttpMode ? 7 : 6}>
             <details className="text-sm">
               <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
                 {job.storedCounts ? 'Report details' : `${job.issues.length} ${job.issues.length === 1 ? 'issue' : 'issues'}`}

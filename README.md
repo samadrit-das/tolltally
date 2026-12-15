@@ -26,7 +26,7 @@ npm run dev
 
 `NEXT_PUBLIC_API_BASE_URL` defaults to `http://localhost:8080/api`. Update `.env.local` if the backend uses a different URL. Set `NEXT_PUBLIC_DATA_SOURCE=mock` locally or `TOLLTALLY_FRONTEND_DATA_SOURCE=mock` in Compose to open the demo.
 
-Use **Data Imports** for CSV and Parquet imports, trip detection, and toll processing. **Toll Intelligence** contains the Day 3 route strategy analysis. **Reports** downloads the API's CSV files for the selected dates and vehicle.
+Use **Data Imports** for CSV and Parquet imports, trip detection, and toll processing. In live mode, **Vehicle Settings** edits imported configurations and opens each vehicle’s **Vehicle 360°** profile. **Toll Explorer** browses trips by UTC date or vehicle. **Reports** downloads the API's CSV files for the selected dates and vehicle. The Day 3 route strategy analysis remains available through `/api/day3/analyze`.
 
 ## Host development
 
@@ -68,7 +68,7 @@ Invoke-RestMethod "$api/api/tolls/process" -Method Post -ContentType 'applicatio
 Invoke-RestMethod "$api/api/summary?from=2026-12-01&to=2026-12-10"
 ```
 
-Browser uploads send multipart form data with one `file` field to `/api/import/upload/vehicles` or `/api/import/upload/gps`. Pass the browser's `FormData` directly to `fetch` so it adds the multipart boundary.
+Browser uploads send multipart form data with one `file` field to `/api/import/upload/vehicles` (up to 64 MiB) or `/api/import/upload/gps` (up to 500 MiB on the local API). Pass the browser's `FormData` directly to `fetch` so it adds the multipart boundary.
 
 ```powershell
 # From the repository root with the backend running
@@ -83,6 +83,7 @@ This writes the three assignment CSVs to `results/`. They contain completed cano
 cd backend
 cargo check --locked
 cargo test --locked --all-features
+cargo test --locked --all-features --test explorer -- --ignored
 cargo build --locked --all-features --bins
 python -B -m unittest discover -s tests -p 'test_*.py' -v
 python -B tests/smoke.py --binary target/debug/tolltally.exe --lambda-binary target/debug/tolltally-lambda.exe --init-binary target/debug/init_db.exe --sample-dir ../data

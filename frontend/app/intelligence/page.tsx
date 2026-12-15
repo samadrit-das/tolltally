@@ -1,10 +1,5 @@
-import type { Metadata } from 'next';
-import { IntelligenceView } from '@/components/intelligence/intelligence-view';
-
-export const metadata: Metadata = {
-  title: 'Toll intelligence',
-};
+import { redirect } from 'next/navigation';
 
 export default function IntelligencePage() {
-  return <IntelligenceView />;
+  redirect('/toll-explorer');
 }

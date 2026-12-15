@@ -5,13 +5,14 @@ export interface DemoState {
   createdVehicles: Vehicle[];
   vehicleEdits: Record<string, Partial<Vehicle>>;
   resolvedTripIds: string[];
+  bookmarkedTripIds: string[];
   importJobs: ImportJob[];
 }
 
 const STORAGE_KEY = 'tolltally.demo-state';
 
 export function emptyDemoState(): DemoState {
-  return { version: 1, createdVehicles: [], vehicleEdits: {}, resolvedTripIds: [], importJobs: [] };
+  return { version: 1, createdVehicles: [], vehicleEdits: {}, resolvedTripIds: [], bookmarkedTripIds: [], importJobs: [] };
 }
 
 export function loadDemoState(): DemoState {
@@ -20,7 +21,7 @@ export function loadDemoState(): DemoState {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return emptyDemoState();
     const parsed = JSON.parse(raw) as DemoState;
-    return parsed.version === 1 ? parsed : emptyDemoState();
+    return parsed.version === 1 ? { ...parsed, bookmarkedTripIds: parsed.bookmarkedTripIds ?? [] } : emptyDemoState();
   } catch {
     return emptyDemoState();
   }

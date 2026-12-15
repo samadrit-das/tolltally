@@ -75,7 +75,18 @@ export function TripRouteMap({ route, gaps, tolls }: TripRouteMapProps) {
         bounds.extend([toll.lat, toll.lng]);
       }
 
-      map.fitBounds(bounds, { padding: [28, 28] });
+      map.fitBounds(bounds, { padding: [28, 28], maxZoom: 16 });
+      const fullRoute = new L.Control({ position: 'topright' });
+      fullRoute.onAdd = () => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = 'Full route';
+        button.className = 'rounded border bg-card px-3 py-1.5 font-medium shadow';
+        L.DomEvent.disableClickPropagation(button);
+        button.addEventListener('click', () => map?.fitBounds(bounds, { padding: [28, 28], maxZoom: 16 }));
+        return button;
+      };
+      fullRoute.addTo(map);
     }
 
     void render();
@@ -88,9 +99,9 @@ export function TripRouteMap({ route, gaps, tolls }: TripRouteMapProps) {
   return (
     <div
       ref={containerRef}
-      role="img"
+      role="region"
       aria-label="Trip route map. Dashed red segments mark GPS gaps and orange markers show toll plazas."
-      className="h-80 w-full overflow-hidden rounded-lg border border-border"
+      className="relative isolate z-0 h-80 w-full overflow-hidden rounded-lg border border-border"
     />
   );
 }

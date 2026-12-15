@@ -2,7 +2,8 @@ import { HIGH_COST_TOLL_USD } from '@/lib/constants';
 import { bucketStartKey, enumerateBucketKeys, toDateKey } from '@/lib/dates';
 import { matchesSearch, groupBy, totalCosts, tollCosts, tripCosts, pageRows, sortRows } from './http-analytics';
 import type { DateFilters, FacilityActivity, ImportResult, TollFilters, TripFilters, TrendFilters } from '@/types';
-import type { TollTallyAPI } from './contract';
+import type { TollTallyAPI, UploadProgressCallback } from './contract';
+import type { ExplorerDate, ExplorerOverview, ExplorerVehicle, ExplorerWindow, VehicleConfig, VehiclePatch } from './explorer-models';
 import {
   mapGpsHealth, mapImport, mapPage, mapToll, mapTrip, mapTripDetail, mapVehicle,
   type ApiImport, type ApiPage, type ApiSummary, type ApiToll, type ApiTrip, type ApiVehicle,
@@ -11,6 +12,17 @@ import {
 const BASE_URL = (process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:8080/api').replace(/\/+$/, '');
 type Scope = DateFilters & { vehicleId?: string };
 type ImportKind = 'vehicles' | 'gps';
+export interface ActiveImport {
+  id: string;
+  kind: ImportKind | 'recalculation';
+  detection?: { processed: number; total: number; detected: number; inserted: number; updated: number } | null;
+  file: string;
+  stage: 'validating' | 'saving' | 'detecting';
+  inserted: number;
+  updated: number;
+  alreadyPresent: number;
+  tripsSaved: number;
+}
 type QueryValue = string | number | boolean | null | undefined;
 
 function pathWithQuery(path: string, params: Record<string, QueryValue>): string {
@@ -44,11 +56,33 @@ function post<T>(path: string, body: unknown): Promise<T> {
   });
 }
 
-function upload(kind: ImportKind, file: File): Promise<ImportResult> {
+async function upload(kind: ImportKind, file: File, onProgress?: UploadProgressCallback): Promise<ImportResult> {
   const body = new FormData();
   body.append('file', file);
-  return request<ApiImport>(`/import/upload/${kind}`, { method: 'POST', body })
-    .then((report) => ({ job: mapImport(report, file.size) }));
+  const report = await new Promise<ApiImport>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    if (onProgress) {
+      xhr.upload.addEventListener('progress', ({ lengthComputable, loaded, total }) => {
+        onProgress(lengthComputable && total > 0 ? Math.min(99, Math.floor(loaded / total * 100)) : null);
+      });
+      xhr.upload.addEventListener('load', () => onProgress(100));
+    }
+    xhr.addEventListener('load', () => {
+      if (xhr.status < 200 || xhr.status >= 300) {
+        reject(new Error(xhr.response?.error?.message ?? `Request failed (HTTP ${xhr.status}).`));
+      } else if (!xhr.response) {
+        reject(new Error('The server returned an invalid import report.'));
+      } else {
+        resolve(xhr.response as ApiImport);
+      }
+    });
+    xhr.addEventListener('error', () => reject(new Error('The connection to the upload server failed.')));
+    xhr.addEventListener('abort', () => reject(new Error('The upload was canceled.')));
+    xhr.open('POST', `${BASE_URL}/import/upload/${kind}`);
+    xhr.responseType = 'json';
+    xhr.send(body);
+  });
+  return { job: mapImport(report, file.size) };
 }
 
 // Share reads issued concurrently by dashboard widgets. Later refreshes read the server again.
@@ -90,6 +124,27 @@ export async function getVehicleConfiguration() {
   return (await readVehicles({})).map((row) => mapVehicle(row, []));
 }
 
+export const explorerApi = {
+  vehicles: () => request<VehicleConfig[]>('/vehicles?configuration=true'),
+  vehicle: (id: string) => request<VehicleConfig>(`/vehicles/${idPath(id)}?configuration=true`),
+  patchVehicle: (id: string, patch: VehiclePatch) => request<VehicleConfig>(`/vehicles/${idPath(id)}`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch),
+  }),
+  dates: (window: ExplorerWindow, page: number, id?: string) => request<ApiPage<ExplorerDate>>(
+    pathWithQuery(`/toll-explorer/${id ? 'by-vehicle' : 'by-date'}`, { ...window, vehicle_id: id, page, limit: 15 }),
+  ),
+  dateVehicles: (date: string, page: number) => request<ApiPage<ExplorerVehicle>>(
+    pathWithQuery(`/toll-explorer/dates/${idPath(date)}/vehicles`, { page, limit: 15 }),
+  ),
+  trips: (id: string, window: ExplorerWindow, page: number, sort = 'asc') => request<ApiPage<ApiTrip>>(
+    pathWithQuery(`/vehicles/${idPath(id)}/trips`, { ...window, page, limit: 20, sort }),
+  ).then((result) => mapPage(result, mapTrip)),
+  overview: (id: string, window: ExplorerWindow = {}) => request<ExplorerOverview>(
+    pathWithQuery(`/vehicles/${idPath(id)}/overview`, { ...window }),
+  ),
+  recalculate: (id: string) => post<{ api_calls: number; cached: boolean }>(`/trips/${idPath(id)}/recalculate`, {}),
+};
+
 function matchesToll(row: ReturnType<typeof mapToll>, filters: TollFilters) {
   return (!filters.tripId || row.tripId === filters.tripId) &&
     (!filters.road || filters.road === 'all' || row.road === filters.road) &&
@@ -104,6 +159,11 @@ function matchesTrip(row: ReturnType<typeof mapTrip>, filters: TripFilters) {
     (filters.minCost === undefined || (row.tollCost !== null && row.tollCost >= filters.minCost)) &&
     (filters.maxCost === undefined || (row.tollCost !== null && row.tollCost <= filters.maxCost)) &&
     matchesSearch(filters.search, row.id, row.vehicleId, row.originName, row.destinationName);
+}
+
+function tripQuery(filters: TripFilters) {
+  const status = filters.status === 'processing_failed' ? 'failed' : filters.status === 'all' ? undefined : filters.status;
+  return { ...scopeQuery(filters), status, charged: filters.charged, bookmarked: filters.bookmarked, sort: filters.sortDir };
 }
 
 async function getVehicles(scope: Scope) {
@@ -243,9 +303,8 @@ export const httpApi: TollTallyAPI = {
   createVehicle: unsupported, updateVehicle: unsupported, setVehicleStatus: unsupported, deleteVehicle: unsupported,
 
   async getTrips(filters = {}) {
-    const status = filters.status === 'processing_failed' ? 'failed' : filters.status === 'all' ? undefined : filters.status;
-    const query = { ...scopeQuery(filters), status, sort: filters.sortDir };
-    if (status === 'flagged') return pageRows([], filters);
+    const query = tripQuery(filters);
+    if (query.status === 'flagged') return pageRows([], filters);
     const localFilter = filters.search || filters.minCost !== undefined || filters.maxCost !== undefined || (filters.sortBy && filters.sortBy !== 'startTime');
     if (localFilter) {
       const rows = (await allPages<ApiTrip>('/trips', query)).map(mapTrip).filter((row) => matchesTrip(row, filters));
@@ -256,14 +315,20 @@ export const httpApi: TollTallyAPI = {
     })), mapTrip);
   },
   async getTripSummary(scope = {}) {
-    const [summary, rows] = await Promise.all([readSummary(scope), readTrips(scope)]);
+    const query = tripQuery(scope);
+    const rows = query.status === 'flagged' ? [] : (await allPages<ApiTrip>('/trips', query)).map(mapTrip).filter((row) => matchesTrip(row, scope));
+    const { total, currency, costs } = totalCosts(rows.flatMap(tripCosts));
+    const hasKnownPrice = costs.length > 0 || rows.some((row) => row.status === 'completed' && row.tollCount === 0);
     return {
-      totalTrips: summary.total_trips, totalDistanceKm: rows.reduce((sum, row) => sum + (row.distance_km ?? 0), 0),
-      totalTollCost: summary.total_toll_cost, currency: summary.currency, costs: summary.totals_by_currency,
-      flaggedTrips: rows.filter((row) => row.status === 'failed').length,
+      totalTrips: rows.length, totalDistanceKm: rows.reduce((sum, row) => sum + row.distanceKm, 0),
+      totalTollCost: hasKnownPrice ? total : null, currency, costs,
+      flaggedTrips: rows.filter((row) => row.status === 'processing_failed').length,
     };
   },
   getTrip: (id) => request<ApiTrip>(`/trips/${idPath(id)}`).then(mapTripDetail),
+  setTripBookmark: (id, bookmarked) => request(`/trips/${idPath(id)}/bookmark`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ bookmarked }),
+  }),
   async getFlaggedTrips(scope = {}) {
     return (await httpApi.getTrips({ ...scope, status: 'processing_failed', pageSize: 5 })).items;
   },
@@ -297,8 +362,8 @@ export const httpApi: TollTallyAPI = {
   getToll: (id) => request<ApiToll>(`/tolls/${idPath(id)}`).then(mapToll),
 
   getImportStatus: () => allPages<ApiImport>('/import/reports', { sort: 'desc' }).then((rows) => rows.map((row) => mapImport(row))),
-  importVehicles: (file) => upload('vehicles', file),
-  importGps: (file) => upload('gps', file),
+  importVehicles: (file, onProgress) => upload('vehicles', file, onProgress),
+  importGps: (file, onProgress) => upload('gps', file, onProgress),
   processTrips: unsupported, processTolls: unsupported,
 
   getExpensiveRoads: expensiveRoads,
@@ -332,7 +397,9 @@ export const httpApi: TollTallyAPI = {
     })).sort((a, b) => a.vehicleId.localeCompare(b.vehicleId) || a.date.localeCompare(b.date) ||
       (a.currency ?? '').localeCompare(b.currency ?? ''));
   },
-  exportTrips: (scope = {}) => response(pathWithQuery('/exports/trips', scopeQuery(scope))).then((result) => result.blob()),
+  exportTrips: (scope = {}) => response(pathWithQuery('/exports/trips', {
+    ...scopeQuery(scope), charged: scope.charged, bookmarked: scope.bookmarked,
+  })).then((result) => result.blob()),
   exportTolls: (scope = {}) => response(pathWithQuery('/exports/tolls', scopeQuery(scope))).then((result) => result.blob()),
   exportDailySummary: (scope = {}) => response(pathWithQuery('/exports/daily-summary', scopeQuery(scope))).then((result) => result.blob()),
 
@@ -361,9 +428,11 @@ export interface CalculationOptions {
   max_calls?: number;
 }
 
-interface DetectionResult {
+export interface DetectionResult {
   total_trips_detected: number;
   total_trips_saved: number;
+  total_inserted: number;
+  total_updated: number;
   vehicles: Array<{ vehicle_id: string; status: string; trips_detected: number; trips_saved: number; details?: string; trip_ids?: string[] }>;
 }
 
@@ -412,11 +481,14 @@ export interface TollJob {
   total: number;
   processed: number;
   failed: number;
+  tolls_saved?: number;
 }
 
 export const backendOperations = {
   startTollJob: (vehicles: string) => post<{ id: string }>('/processing/jobs', { vehicles }),
   getTollJobs: () => request<TollJob[]>('/processing/jobs'),
+  openTollJobEvents: () => new EventSource(`${BASE_URL}/processing/jobs/events`),
+  openImportEvents: () => new EventSource(`${BASE_URL}/import/events`),
   downloadTollJob: (id: string) => response('/processing/jobs/' + encodeURIComponent(id) + '/report').then((r) => r.blob()),
   downloadImportReport: (id: string) => response('/imports/' + encodeURIComponent(id) + '/report').then((r) => r.blob()),
   importServerFile: (kind: ImportKind, data: { file_path: string; batch_size?: number; vehicle_id?: string }) =>

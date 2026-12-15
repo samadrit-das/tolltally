@@ -12,15 +12,23 @@ Base URL `http://localhost:8080`. The dashboard and download routes below also a
 | `POST /api/import/upload/gps` | Multipart `file` with Parquet content. Aliases `/imports/gps`, `/api/imports/gps` | `gps_points`, `import_reports` | Smoke passed · multipart and invalid content |
 | `GET /api/import/reports` | `page`, `limit`, `sort`. Aliases `/imports`, `/api/imports` | `import_reports` | Smoke passed · persisted results |
 | `POST /api/trips/detect` | JSON `vehicles`, optional `date`, `min_trip_km`, `protected_intervals` | `vehicles`, `gps_points`, `trips` | Smoke passed · persistence, replay, and changed GPS |
+| `POST /api/trips/toll-aware` | JSON `vehicle_id`, required `max_calls` (1–100) | `trips`, `tolls`, `ticket_window_cache`, `ticket_split_state` | Prices saved GPS parts and publishes repaired trips atomically on a MongoDB replica set |
 | `POST /api/tolls/process` | JSON `vehicles`, optional `date`, `max_calls` | `trips`, `vehicles`, `api_responses`, `tolls` | Smoke passed · upstream failures, retries, caching, and write recovery |
 | `POST /api/tollguru/calculate` | Legacy vehicle-day JSON `vehicles`, optional `date`, `max_calls` | `vehicles`, `gps_points`, `api_responses` | Smoke passed · legacy request and cache |
 | `GET /api/day3/analyze` | `vehicle`, optional `date`, `retry=true` | `vehicles`, `gps_points`, `trips`, `day3_analyses`, optional `tolltally_baselines` | Smoke passed · all strategies, fallback date and incomplete results |
 | `GET /summary` | `vehicle`, `from`, `to` | `trips`, `vehicles`, `tolls` | Smoke passed · date filters and currency totals |
 | `GET /vehicles` | `vehicle`, `from`, `to` | `vehicles`, `gps_points`, `trips` | Smoke passed · configured vehicles |
 | `GET /vehicles/{id}` | `from`, `to` | `vehicles`, `gps_points`, `trips` | Smoke passed · GPS and cost statistics |
+| `PATCH /vehicles/{id}` | JSON configuration fields | `vehicles` | Updates an existing vehicle |
 | `GET /vehicles/{id}/trips` | `from`, `to`, `status`, `page`, `limit`, `sort` | `trips` | Smoke passed · vehicle filter and pagination |
+| `GET /api/vehicles/{id}/overview` | Optional `from`, `to` | `vehicles`, `gps_points`, `trips` | Configuration, metrics and active travel dates |
+| `GET /api/toll-explorer/by-date` | Required `from`, `to`, optional `page`, `limit` | `trips` | Daily rollups |
+| `GET /api/toll-explorer/by-vehicle` | Required `vehicle_id`, optional `from`, `to`, `page`, `limit` | `trips` | Daily rollups for one vehicle |
+| `GET /api/toll-explorer/dates/{date}/vehicles` | `page`, `limit` | `trips`, `vehicles` | Vehicle rollups for one UTC day |
+| `POST /api/trips/{id}/recalculate` | Trip ID | `vehicles`, `trips`, `tolls`, `api_responses` | Up to three paid requests, including retries |
 | `GET /trips` | `vehicle`, `from`, `to`, `status`, `page`, `limit`, `sort` | `trips` | Smoke passed · UTC date and status filters |
 | `GET /trips/{id}` | Trip ID in path | `trips`, `tolls` | Smoke passed · geometry, tolls and missing resource |
+| `PATCH /api/trips/{id}/bookmark` | JSON `bookmarked` boolean | `trips` | Save or remove a shared local trip bookmark |
 | `GET /tolls` | `vehicle`, `from`, `to`, `page`, `limit`, `sort` | `tolls`, `trips` | Smoke passed · pagination and canonical tolls |
 | `GET /tolls/{id}` | Toll ID in path | `tolls`, `trips` | Smoke passed · toll details and obsolete toll lookup |
 | `GET /api/processing/status` | No parameters. Also `/processing/status` | `trips` | Smoke passed · persisted progress |
@@ -49,7 +57,7 @@ Batch processing routes return HTTP 200 after processing a batch and report per-
 
 ## Imports and reports
 
-Example server-side request body `{"file_path":"../data/vehicles.csv","batch_size":500}`. Paths must resolve inside `IMPORT_DIR`. Optional `vehicle_id` imports a single vehicle. Multipart uploads accept one CSV or Parquet file up to 64 MiB and return the same report schema. The server validates the extension and identifies the format before passing the file to the processor. An import can partially persist a batch before a later processing or database failure. Use the import ID to check its stored report.
+Example server-side request body `{"file_path":"../data/vehicles.csv","batch_size":500}`. Paths must resolve inside `IMPORT_DIR`. Optional `vehicle_id` imports a single vehicle. The local API accepts one GPS Parquet file up to 500 MiB or one vehicle CSV up to 64 MiB per multipart request. The API streams the upload to `UPLOAD_DIR` or the system temporary directory, so that directory needs enough free disk space for the file. The server validates the extension and identifies the format before passing the file to the processor. An import can partially persist a batch before a later processing or database failure. Use the import ID to check its stored report.
 
 ```json
 {
@@ -128,6 +136,27 @@ The full response includes both deltas, ticket evidence, GPS quality and any ava
  "currency":"USD","totals_by_currency":[{"currency":"USD","cost":8.25}]}
 ```
 
+`GET /vehicles?configuration=true` returns lightweight records for the fleet picker. `GET /vehicles/{id}?configuration=true` returns the normalized configuration and latest GPS activity. `PATCH /vehicles/{id}` accepts `vehicle_type`, `axle_count` (alias `axles`), `name`, `license_plate`, and `description`. Plate and description can be edited when the corresponding fields exist on the vehicle. Names must contain 1–120 characters after trimming. Plates accept up to 32 characters and descriptions up to 1,000. Unknown or null fields are rejected. IDs are immutable strings. Allowed type/axle pairs are `2AxlesAuto`/2, `2AxlesTruck`/2, `3AxlesTruck`/3, and `5AxlesTruck`/5. The class establishes the axle count if that count is omitted. An inconsistent pair returns HTTP 400.
+
+For `PATCH /vehicles/00905418743926523` with `{"vehicle_type":"5AxlesTruck","axle_count":5}`, an example response is
+
+```json
+{"vehicle_id":"00905418743926523","name":"Depot hauler","vehicle_type":"5AxlesTruck",
+ "tollguru_type":"5AxlesTruck","axle_count":5,"updated_at":"2026-12-13T11:00:00.000Z"}
+```
+
+**Explorer and Vehicle 360°.** `from` and `to` are inclusive UTC dates. The time window starts at midnight UTC on `from` and ends just before midnight UTC after `to`. A trip is grouped under its start day even if it finishes on the following day. By-vehicle and overview requests can omit both dates for all dated trips. An overview returns `{vehicle, metrics, active_dates}`. The date and vehicle rollup endpoints return `{items, page, limit, total}`. To open a vehicle node, call `GET /vehicles/{id}/trips?from=…&to=…` with the selected date in both fields. Example date response
+
+```json
+{"items":[{"date":"2026-12-01","metrics":{"trip_count":3,"distance_km":155.0,"toll_count":2,
+ "vehicle_count":2,"unpriced_trips":0,"currency_neutral_zero_trips":1,
+ "totals_by_currency":[{"currency":"CAD","cost":3.0},{"currency":"USD","cost":10.0}],
+ "average_costs":[{"currency":"CAD","cost":3.0,"trip_count":1},{"currency":"USD","cost":10.0,"trip_count":1}]}}],
+ "page":1,"limit":15,"total":1}
+```
+
+Each date-vehicle item has `{vehicle_id, vehicle, metrics}`. `vehicle_count` is populated for date rollups. Superseded trips are excluded. `unpriced_trips` counts failed, pending, or otherwise incomplete pricing. `toll_count` is the count recorded on completed trips. Currency-neutral toll-free trips report zero and never introduce a currency into an aggregate.
+
 **Trips and tolls.** Trips, tolls and reports use 1-based `page` (default 1) and `limit` (default 50, maximum 200). The timestamp sort defaults to descending, with a stable identifier tie-break. Pass `sort=asc` for earliest first. `vehicleId` and `pageSize` are accepted as aliases. Trip filters accept `status=detected|completed|failed`. Trip date filters use start date. Toll date filters use event date with trip date as a fallback.
 
 ```json
@@ -137,7 +166,7 @@ The full response includes both deltas, ticket evidence, GPS quality and any ava
  "page":1,"limit":50,"total":1}
 ```
 
-`GET /trips/{id}` returns the trip object with `route_geometry` as a GeoJSON LineString, `route.polyline` when the provider supplies one, `start_coordinates`, `end_coordinates`, `gps_quality`, `cost_by_currency`, and `tolls`. The LineString uses the stored GPS trace. A toll detail, trip toll entry, or item from `GET /tolls` has this shape:
+`GET /trips/{id}` returns the trip with `route_geometry` as a GeoJSON LineString, its endpoints, GPS quality, currency breakdown and tolls. Geometry comes from stored GeoJSON, then the trip GPS CSV, then GPS points in the trip's recorded time window. With fewer than two usable points the geometry is null. `route.polyline` is also returned when present. The map uses the LineString and event coordinates. Trip rows expose `toll_pricing_stale` and `priced_vehicle_type` when available. `toll_price_range` is populated when at least two comparable payment methods cover every toll in the same currency. Per-event `payment_rates` only include amounts in the event’s currency, and the raw provider response stays in MongoDB. A toll detail, trip toll entry, or item from `GET /tolls` has this shape:
 
 ```json
 {"toll_id":"example_toll","trip_id":"example_trip","vehicle_id":"921744111967402","toll_name":"Exit",
@@ -149,6 +178,14 @@ The full response includes both deltas, ticket evidence, GPS quality and any ava
 
 Unaffiliated payment options are not added together. A completed mixed-currency trip or aggregate has null scalar cost and currency. Read the currency breakdown. A failed or detected trip has null toll count and cost, while a completed toll-free trip has numeric zeros.
 
+Pass `charged=true` to trip lists or trip CSV exports to select completed trips with a positive scalar cost or a positive amount in any stored currency. Pass `bookmarked=true` to select saved bookmarks. Trip list and detail records expose `bookmarked` and default it to `false` for older trips. Set it with `PATCH /api/trips/{id}/bookmark` and `{"bookmarked":true}` or `{"bookmarked":false}`. This is shared state in the local MongoDB database.
+
+After a class edit, completed trip totals remain visible with a staleness flag. `POST /api/trips/{id}/recalculate` is an explicit single-trip operation. It uses the latest vehicle class and archived pricing stays available for audit. A failed recalculation leaves the saved totals available. Example successful response
+
+```json
+{"trip_id":"example_trip","status":"completed","cached":false,"toll_count":1,"api_calls":1}
+```
+
 **Processing status.** `GET /api/processing/status` counts currently canonical persisted trips. `vehicles_processed` counts distinct vehicles with at least one such trip. The timestamp describes the last saved trip change.
 
 ```json
@@ -156,8 +193,10 @@ Unaffiliated payment options are not added together. A completed mixed-currency 
  "last_processed_at":"2026-12-02T11:10:00.000Z"}
 ```
 
+**Live toll jobs.** `GET /api/processing/jobs` returns the latest 30 job records. The standalone API also serves `GET /api/processing/jobs/events` as `text/event-stream`. It sends a named `jobs` event on connection and after persisted job changes. Each event contains the same JSON array as the history endpoint. Keep-alive comments maintain the connection between updates. After reconnecting, use the first event as the current snapshot. The local Lambda adapter continues to serve job history and finished reports.
+
 **CSV downloads.** The three export routes return `text/csv` with attachment filenames `trips.csv`, `tolls.csv`, and `daily_summary.csv`. Their header and column order match the assignment. A daily row is grouped by vehicle, trip start day and currency. A multi-currency trip is represented once per currency in those rows. Trips with mixed currencies have blank scalar cost and currency in `trips.csv`.
 
-For the existing mock frontend, map its camelCase view models to the fields above. For example, calculate `pageCount` from `Math.ceil(total / limit)`, map `trip_id` to `id`, and convert `duration_seconds` to minutes. After mapping the views you want to connect, set `NEXT_PUBLIC_DATA_SOURCE=http` and `NEXT_PUBLIC_API_BASE_URL=http://localhost:8080/api` for the HTTP client. Use the configured port when Compose maps a different host port. Additional mock analytics and vehicle mutation routes are outside this API inventory.
+Set `NEXT_PUBLIC_DATA_SOURCE=http` and `NEXT_PUBLIC_API_BASE_URL=http://localhost:8080/api` to use the live frontend features. Use the configured port when Compose maps a different host port.
 
 Import the [Postman collection](tolltally.postman_collection.json) for runnable requests or use the [OpenAPI document](openapi.yaml) to generate a client. The collection's paid routes require setting `allowPaidCalls` to `true`.

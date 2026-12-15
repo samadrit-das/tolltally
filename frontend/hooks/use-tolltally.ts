@@ -80,14 +80,14 @@ export function useTrips(extra: WithoutDates<TripFilters> = {}) {
   return useApiData(['trips', query], () => api.getTrips(query));
 }
 
-export function useTripSummary(vehicleId?: string) {
+export function useTripSummary(extra: WithoutDates<TripFilters> = {}) {
   const { filters } = useDateRange();
-  const scope = { ...filters, vehicleId };
+  const scope = { ...filters, ...extra };
   return useApiData(['trip-summary', scope], () => api.getTripSummary(scope));
 }
 
 export function useTrip(id: string) {
-  return useApiData(['trip', id], () => api.getTrip(id));
+  return useSWR(['trip', id], () => api.getTrip(id));
 }
 
 export function useFlaggedTrips() {

@@ -1,6 +1,7 @@
 use axum::{
     extract::{Multipart, Path as RoutePath, State},
     http::StatusCode,
+    response::sse::{Event, KeepAlive, Sse},
     Json,
 };
 
@@ -9,25 +10,146 @@ use mongodb::{
     Database,
 };
 
-use futures::TryStreamExt;
+use futures::{stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use std::{
     collections::BTreeSet,
+    convert::Infallible,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::LazyLock,
+    time::{Duration, Instant},
 };
 
 use crate::api;
+use crate::day2_routes::DetectTripsResponse;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
     process::Command,
 };
 
-pub const MAX_UPLOAD: usize = 64 * 1024 * 1024;
+const MIB: usize = 1024 * 1024;
+type Progress = Option<(String, Value)>;
+static IMPORT_PROGRESS: LazyLock<tokio::sync::watch::Sender<Progress>> =
+    LazyLock::new(|| tokio::sync::watch::Sender::new(None));
+pub const MAX_VEHICLE_UPLOAD: usize = 64 * MIB;
+pub const MAX_GPS_UPLOAD: usize = 500 * MIB;
+pub const MULTIPART_OVERHEAD: usize = 64 * 1024;
 
 type ApiError = (StatusCode, String);
+
+pub async fn events(State(db): State<Database>) -> impl axum::response::IntoResponse {
+    let mut updates = IMPORT_PROGRESS.subscribe();
+    let name = db.name().to_owned();
+    let initial = progress_event(&updates.borrow_and_update(), &name);
+    let changes = stream::unfold((updates, name), |(mut updates, name)| async move {
+        updates.changed().await.ok()?;
+        let event = progress_event(&updates.borrow_and_update(), &name);
+        Some((Ok::<_, Infallible>(event), (updates, name)))
+    });
+    (
+        [("x-accel-buffering", "no")],
+        Sse::new(stream::once(async move { Ok(initial) }).chain(changes))
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15))),
+    )
+}
+
+fn progress_event(progress: &Progress, database: &str) -> Event {
+    let data = progress
+        .as_ref()
+        .filter(|(name, _)| name == database)
+        .map_or_else(|| "null".to_owned(), |(_, value)| value.to_string());
+    Event::default().event("import-progress").data(data)
+}
+
+fn publish_progress(db: &Database, report: &ImportReport, stage: &str) {
+    publish_snapshot(db, report, stage, None);
+}
+
+pub(crate) fn clear_progress() {
+    IMPORT_PROGRESS.send_replace(None);
+}
+
+pub(crate) fn publish_recalculation(db: &Database, id: &str, summary: &DetectTripsResponse, total: usize) {
+    let report = ImportReport {
+        report_id: id.to_owned(),
+        import_type: "recalculation".into(),
+        ..Default::default()
+    };
+    publish_snapshot(db, &report, "detecting", Some((summary, 0, total)));
+}
+
+fn publish_snapshot(
+    db: &Database,
+    report: &ImportReport,
+    stage: &str,
+    batch: Option<(&DetectTripsResponse, usize, usize)>,
+) {
+    let snapshot = progress_snapshot(report, stage, batch);
+    IMPORT_PROGRESS.send_replace(Some((db.name().to_owned(), snapshot)));
+}
+
+fn progress_snapshot(
+    report: &ImportReport,
+    stage: &str,
+    batch: Option<(&DetectTripsResponse, usize, usize)>,
+) -> Value {
+    let detection = batch.map(|(summary, offset, total)| serde_json::json!({
+        "processed": offset + summary.vehicles.len(),
+        "total": total,
+        "detected": report.trips_detected + summary.total_trips_detected,
+        "inserted": report.trips_inserted + summary.total_inserted,
+        "updated": report.trips_updated + summary.total_updated,
+    }));
+    serde_json::json!({
+        "id": report.report_id, "kind": report.import_type, "file": report.file, "stage": stage,
+        "inserted": report.inserted, "updated": report.updated, "alreadyPresent": report.already_present,
+        "tripsSaved": report.trips_saved + batch.map_or(0, |(summary, _, _)| summary.total_trips_saved),
+        "detection": detection,
+    })
+}
+
+#[test]
+fn trip_progress_accumulates_batches_separately_from_gps_rows() {
+    let report = ImportReport {
+        inserted: 5000,
+        trips_detected: 80,
+        trips_inserted: 50,
+        trips_updated: 10,
+        trips_saved: 80,
+        ..Default::default()
+    };
+    let batch = DetectTripsResponse {
+        total_trips_detected: 7,
+        total_inserted: 3,
+        total_updated: 1,
+        total_trips_saved: 5,
+        total_skipped: 1,
+        total_superseded: 0,
+        vehicles: vec![],
+    };
+    let event = progress_snapshot(&report, "detecting", Some((&batch, 50, 51)));
+    assert_eq!(event["inserted"], 5000);
+    assert_eq!(event["tripsSaved"], 85);
+    assert_eq!(event["detection"], serde_json::json!({
+        "processed": 50, "total": 51, "detected": 87, "inserted": 53, "updated": 11
+    }));
+}
+
+pub async fn recover_interrupted(db: &Database) -> mongodb::error::Result<()> {
+    let now = mongodb::bson::DateTime::now();
+    db.collection::<Document>("import_reports").update_many(
+        doc! {"status": "processing"},
+        vec![doc! {"$set": {
+            "status": {"$cond": [{"$or": [{"$gt": ["$inserted", 0]}, {"$gt": ["$updated", 0]}, {"$gt": ["$trips_saved", 0]}]}, "partial", "failed"]},
+            "completed_at": chrono::Utc::now().to_rfc3339(), "updated_at": now,
+            "error": "The backend stopped before this import finished. Upload the source file again to retry.",
+        }}],
+    ).await?;
+    Ok(())
+}
 
 #[derive(Deserialize)]
 pub struct ImportRequest {
@@ -57,6 +179,9 @@ pub struct ImportReport {
     pub write_errors: usize,
     pub batches: usize,
     pub trips_saved: usize,
+    pub trips_detected: usize,
+    pub trips_inserted: usize,
+    pub trips_updated: usize,
 
     pub preprocessing_report: Option<Value>,
     pub error: Option<String>,
@@ -301,6 +426,7 @@ fn prepare_record(collection: &str, raw: Value) -> Result<Document, String> {
 // Common Python processing and MongoDB import logic.
 async fn process_file(
     db: &Database,
+    report_id: ObjectId,
     input: &ImportRequest,
     script: &str,
     collection: &str,
@@ -341,6 +467,7 @@ async fn process_file(
     let mut received_report = false;
     let result_rows = db.collection::<Document>("import_result_rows");
     let mut issues = Vec::with_capacity(limit);
+    let mut last_progress = None;
 
     // Read Python output incrementally.
     while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
@@ -387,6 +514,13 @@ async fn process_file(
 
                 if batch.len() >= limit {
                     save_batch(db, collection, std::mem::take(&mut batch), report).await?;
+                    if last_progress
+                        .is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(1))
+                    {
+                        save_report(db, report_id, report).await?;
+                        publish_progress(db, report, "saving");
+                        last_progress = Some(Instant::now());
+                    }
                 }
             }
 
@@ -429,7 +563,9 @@ async fn process_file(
     let status = child.wait().await.map_err(|e| e.to_string())?;
 
     if !status.success() {
-        return Err("Python processor failed".into());
+        return Err(format!(
+            "Python processor failed ({status}). See the backend log for details."
+        ));
     }
 
     if !received_report {
@@ -492,11 +628,29 @@ async fn run_import(
         "import_started",
         serde_json::json!({"summary": {"report_id": report.report_id, "kind": import_type, "file": report.file}}),
     );
+    publish_progress(&db, &report, "validating");
     let mut affected = BTreeSet::new();
-    let result = process_file(&db, &input, script, collection, &mut report, &mut affected).await;
+    let result = process_file(
+        &db,
+        report_id,
+        &input,
+        script,
+        collection,
+        &mut report,
+        &mut affected,
+    )
+    .await;
     let mut detection_failed = false;
     if collection == "gps_points" && (result.is_ok() || report.inserted > 0) {
+        if let Err(reason) = save_report(&db, report_id, &report).await {
+            api::log(
+                "import_checkpoint_failed",
+                serde_json::json!({"report_id": report.report_id, "reason": reason}),
+            );
+        }
+        publish_progress(&db, &report, "detecting");
         let vehicles = affected.into_iter().collect::<Vec<_>>();
+        let mut processed = 0;
         for ids in vehicles.chunks(50) {
             match crate::day2_routes::detect(
                 &db,
@@ -506,11 +660,17 @@ async fn run_import(
                     min_trip_km: None,
                     protected_intervals: vec![],
                 },
+                |summary, _| {
+                    publish_snapshot(&db, &report, "detecting", Some((summary, processed, vehicles.len())));
+                },
             )
             .await
             {
                 Ok(Json(summary)) => {
                     report.trips_saved += summary.total_trips_saved;
+                    report.trips_detected += summary.total_trips_detected;
+                    report.trips_inserted += summary.total_inserted;
+                    report.trips_updated += summary.total_updated;
                     for vehicle in summary.vehicles {
                         detection_failed |= vehicle.status != "completed";
                         let mut rows = vec![
@@ -538,6 +698,7 @@ async fn run_import(
                     );
                 }
             }
+            processed += ids.len();
         }
     }
 
@@ -566,7 +727,9 @@ async fn run_import(
     report.completed_at = Some(chrono::Utc::now().to_rfc3339());
     report.duplicates += report.already_present;
     // Save the final report even if processing failed.
-    save_report(&db, report_id, &report).await.map_err(error)?;
+    let saved = save_report(&db, report_id, &report).await;
+    clear_progress();
+    saved.map_err(error)?;
 
     api::log(
         "import_finished",
@@ -611,6 +774,28 @@ enum Kind {
 }
 
 impl Kind {
+    fn max_upload(self) -> usize {
+        match self {
+            Self::Vehicles => MAX_VEHICLE_UPLOAD,
+            Self::Gps => MAX_GPS_UPLOAD,
+        }
+    }
+
+    fn upload_error(self, error: axum::extract::multipart::MultipartError) -> ApiError {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            self.upload_too_large()
+        } else {
+            (error.status(), error.body_text())
+        }
+    }
+
+    fn upload_too_large(self) -> ApiError {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("Upload exceeds {} MiB", self.max_upload() / MIB),
+        )
+    }
+
     fn extension(self) -> &'static str {
         match self {
             Self::Vehicles => "csv",
@@ -623,12 +808,19 @@ impl Kind {
         db: Database,
         input: ImportRequest,
         filename: String,
+        staged_file: Option<UploadFile>,
     ) -> Result<Json<ImportReport>, ApiError> {
         let (script, collection, kind) = match self {
             Self::Vehicles => ("processors/vehicles_processor.py", "vehicles", "vehicles"),
             Self::Gps => ("processors/gps_processor.py", "gps_points", "gps"),
         };
-        run_import(db, input, script, collection, kind, filename).await
+        // The accepted import owns the staged file even if the HTTP client disconnects.
+        tokio::spawn(async move {
+            let _staged_file = staged_file;
+            run_import(db, input, script, collection, kind, filename).await
+        })
+        .await
+        .map_err(api::internal)?
     }
 }
 
@@ -659,7 +851,7 @@ async fn import_path(
         .to_str()
         .ok_or_else(|| api::bad("Input path must be UTF-8"))?
         .into();
-    kind.import(db, input, filename).await
+    kind.import(db, input, filename, None).await
 }
 
 async fn validate_file(path: &Path, filename: &str, kind: Kind) -> Result<(), ApiError> {
@@ -742,7 +934,7 @@ async fn upload(
     while let Some(mut field) = multipart
         .next_field()
         .await
-        .map_err(|error| (error.status(), error.body_text()))?
+        .map_err(|error| kind.upload_error(error))?
     {
         if field.name() != Some("file") || staged.is_some() {
             return Err(api::bad("Expected exactly one multipart field named file"));
@@ -754,40 +946,39 @@ async fn upload(
             return Err(api::bad("Upload filename must be a plain filename"));
         }
         let filename = filename.to_owned();
-        let mut destination = tokio::fs::OpenOptions::new()
+        let destination = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
             .await
             .map_err(api::internal)?;
         let guard = UploadFile(path.clone());
+        // Close the destination before the cleanup guard runs, including on errors.
+        let mut destination = destination;
         let mut size = 0;
         while let Some(chunk) = field
             .chunk()
             .await
-            .map_err(|error| (error.status(), error.body_text()))?
+            .map_err(|error| kind.upload_error(error))?
         {
             size += chunk.len();
-            if size > MAX_UPLOAD {
-                drop(destination);
-                return Err((
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "Upload exceeds 64 MiB".into(),
-                ));
+            if size > kind.max_upload() {
+                return Err(kind.upload_too_large());
             }
             destination.write_all(&chunk).await.map_err(api::internal)?;
         }
+        destination.flush().await.map_err(api::internal)?;
         drop(destination);
         validate_file(&path, &filename, kind).await?;
         staged = Some((guard, filename));
     }
-    let (_guard, filename) = staged.ok_or_else(|| api::bad("Missing file field"))?;
+    let (guard, filename) = staged.ok_or_else(|| api::bad("Missing file field"))?;
     let input = ImportRequest {
         file_path: path.to_string_lossy().into_owned(),
         vehicle_id: None,
         batch_size: None,
     };
-    kind.import(db, input, filename).await
+    kind.import(db, input, filename, Some(guard)).await
 }
 
 pub async fn upload_vehicles(

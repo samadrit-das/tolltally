@@ -6,13 +6,17 @@ import Link from 'next/link';
 import { useState } from 'react';
 import { toast } from 'sonner';
 import { DataState } from '@/components/shared/data-state';
+import { ConfirmDialog } from '@/components/shared/confirm-dialog';
 import { KpiCard, PageHeader, SectionCard, StatusBadge, EmptyState, type Tone } from '@/components/shared/ui-kit';
 import { Button } from '@/components/ui/button';
 import { refreshAllData, useTrip } from '@/hooks/use-tolltally';
 import { getErrorMessage } from '@/lib/errors';
 import { formatCurrency, formatDateTime, formatDuration, formatInteger, formatKm, formatTime } from '@/lib/format';
 import { api, isHttpMode } from '@/services/api';
-import type { GpsQuality, TripStatus } from '@/types';
+import { knownTripCosts } from '@/services/explorer-models';
+import { explorerApi } from '@/services/http-api';
+import type { GpsQuality, Trip, TripStatus } from '@/types';
+import { TripBookmarkButton } from './trip-bookmark-button';
 
 const TripRouteMap = dynamic(() => import('@/components/maps/trip-route-map').then((module) => module.TripRouteMap), {
   ssr: false,
@@ -40,9 +44,36 @@ const QUALITY_TONE: Record<GpsQuality, Tone> = {
   poor: 'pink',
 };
 
-export function TripDetailView({ tripId }: { tripId: string }) {
+const PAYMENT_LABEL: Record<string, string> = {
+  tagCost: 'Tag', tagPriCost: 'Primary tag', tagSecCost: 'Secondary tag', cashCost: 'Cash',
+  licensePlateCost: 'License plate', prepaidCardCost: 'Prepaid card', creditCardCost: 'Credit card', cost: 'Reported charge',
+};
+
+function recordedCost(trip: Trip) {
+  if (!isHttpMode) return formatCurrency(trip.tollCost, trip.currency, trip.costs);
+  if (trip.status === 'completed' && trip.tollCount === 0) return formatCurrency(0, trip.currency ?? 'USD');
+  return knownTripCosts(trip).map((row) => formatCurrency(row.cost, row.currency)).join(' · ') || 'Unavailable';
+}
+
+export function TripDetailView({ tripId, embedded = false }: { tripId: string; embedded?: boolean }) {
   const trip = useTrip(tripId);
   const [resolving, setResolving] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const [calculating, setCalculating] = useState(false);
+
+  async function recalculate() {
+    setCalculating(true);
+    try {
+      const result = await explorerApi.recalculate(tripId);
+      await refreshAllData();
+      toast.success(result.cached ? 'Tolls updated from a saved calculation.' : 'Trip tolls recalculated.');
+    } catch (error) {
+      toast.error(getErrorMessage(error, 'Could not recalculate tolls.'));
+    } finally {
+      setCalculating(false);
+      setConfirm(false);
+    }
+  }
 
   async function resolveFlag() {
     setResolving(true);
@@ -66,9 +97,13 @@ export function TripDetailView({ tripId }: { tripId: string }) {
             description={`${formatDateTime(details.startTime)} to ${formatTime(details.endTime)} · ${formatDuration(details.durationMinutes)} · ${formatKm(details.distanceKm)}`}
             actions={
               <>
-                <Button variant="outline" nativeButton={false} render={<Link href="/trips" />}>
+                <TripBookmarkButton tripId={details.id} bookmarked={details.bookmarked} />
+                {!embedded && <Button variant="outline" nativeButton={false} render={<Link href="/trips" />}>
                   Back to trips
-                </Button>
+                </Button>}
+                {isHttpMode && !details.ticketSplitStatus && (details.pricingStale || details.status === 'processing_failed' || details.status === 'detected') && (
+                  <Button variant="outline" onClick={() => setConfirm(true)}>Recalculate Tolls</Button>
+                )}
                 {!isHttpMode && details.status === 'flagged' ? (
                   <Button onClick={() => void resolveFlag()} disabled={resolving}>
                     Mark flag resolved
@@ -81,7 +116,19 @@ export function TripDetailView({ tripId }: { tripId: string }) {
           <div className="flex flex-wrap items-center gap-2">
             <StatusBadge tone={STATUS_TONE[details.status]}>{STATUS_LABEL[details.status]}</StatusBadge>
             <StatusBadge tone={QUALITY_TONE[details.gpsQuality]}>GPS {details.gpsQuality}</StatusBadge>
+            {details.pricingStale && <StatusBadge tone="yellow">Pricing may be stale</StatusBadge>}
+            {details.ticketSplitStatus === 'pending' && <StatusBadge tone="yellow">Ticket exit pending</StatusBadge>}
+            {details.ticketSplitStatus === 'needs_review' && <StatusBadge tone="peach">Ticket visit needs review</StatusBadge>}
+            {isHttpMode && <Link className="break-all text-sm text-primary underline underline-offset-4" href={`/vehicles/${encodeURIComponent(details.vehicleId)}`}>Vehicle {details.vehicleId}</Link>}
+            {details.pricedVehicleType && <span className="text-sm text-muted-foreground">{details.status === 'completed' ? 'Priced as' : 'Detected as'} {details.pricedVehicleType}</span>}
           </div>
+
+          {details.ticketSplitNote && <p className="rounded-lg bg-soft-yellow p-4 text-sm text-soft-yellow-foreground">{details.ticketSplitNote}</p>}
+
+          {details.pricingStale && <p className="rounded-lg bg-soft-yellow p-4 text-sm text-soft-yellow-foreground">This trip shows the saved toll amounts from a previous vehicle configuration.</p>}
+          <ConfirmDialog open={confirm} onOpenChange={(open) => { if (!calculating) setConfirm(open); }} title="Recalculate tolls for this trip?"
+            description="This uses the current vehicle class and can make up to three paid TollGuru requests, including retries. The new result becomes the current pricing after a successful calculation."
+            confirmLabel="Recalculate Tolls" pending={calculating} onConfirm={recalculate} />
 
           {details.flagReason ? (
             <div role="alert" className="rounded-lg bg-soft-pink p-4 text-sm text-soft-pink-foreground">
@@ -90,11 +137,13 @@ export function TripDetailView({ tripId }: { tripId: string }) {
           ) : null}
 
           <section aria-label="Trip metrics" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <KpiCard label="Toll cost" value={formatCurrency(details.tollCost, details.currency, details.costs)} icon={Receipt} tone="blue" />
+            <KpiCard label="Toll cost" value={recordedCost(details)} icon={Receipt} tone="blue" wrapValue />
             <KpiCard label="Toll crossings" value={formatInteger(details.tollCount)} icon={Route} tone="mint" />
             <KpiCard label="GPS gaps" value={formatInteger(details.gpsQuality === 'unknown' ? null : details.gapCount)} hint={details.gapCount ? `Longest ${details.maxGapMinutes} min` : undefined} icon={Signal} tone="peach" />
             <KpiCard label="Invalid points" value={formatInteger(details.gpsQuality === 'unknown' ? null : details.invalidPoints + details.duplicatePoints)} hint={details.gpsQuality === 'unknown' ? undefined : `${details.duplicatePoints} duplicate`} icon={AlertTriangle} tone="pink" />
           </section>
+
+          {details.priceRange && <p className="text-sm text-muted-foreground">Comparable payment methods total {formatCurrency(details.priceRange.min, details.priceRange.currency)}–{formatCurrency(details.priceRange.max, details.priceRange.currency)}.</p>}
 
           <SectionCard title="Route" description="Solid line: recorded GPS. Dashed red: gaps in signal. Orange markers: toll plazas.">
             {details.route.length ? <TripRouteMap route={details.route} gaps={details.gaps} tolls={details.tolls} /> : <EmptyState title="No route geometry available" />}
@@ -103,7 +152,7 @@ export function TripDetailView({ tripId }: { tripId: string }) {
           <div className="grid gap-6 xl:grid-cols-2">
             <SectionCard title="Toll crossings" description="Calculated tolls on this trip.">
               {details.tolls.length === 0 ? (
-                <EmptyState title={details.status === 'detected' ? "Tolls are pending" : details.status === 'processing_failed' ? "Toll processing failed" : "No tolls on this trip"} />
+                <EmptyState title={details.status === 'detected' ? 'Tolls are pending' : details.status === 'processing_failed' ? 'Toll processing failed' : details.tollCount === 0 ? `No tolls detected — ${formatCurrency(0, details.currency ?? 'USD')}` : 'No toll details available'} />
               ) : (
                 <ul className="divide-y divide-border">
                   {details.tolls.map((toll) => (
@@ -113,8 +162,14 @@ export function TripDetailView({ tripId }: { tripId: string }) {
                         <p className="text-xs text-muted-foreground">
                           {toll.entryName} → {toll.exitName} · {formatTime(toll.timestamp)}
                         </p>
+                        {toll.tollType !== 'unknown' && <p className="text-xs capitalize text-muted-foreground">{toll.tollType.replaceAll('_', ' ')}</p>}
+                        {toll.paymentRates && Object.keys(toll.paymentRates).length > 0 && <ul className="mt-1 flex flex-wrap gap-x-2 text-xs text-muted-foreground" aria-label="Payment-method prices">
+                          {Object.entries(toll.paymentRates).map(([method, rate]) => <li key={method}>{PAYMENT_LABEL[method] ?? method} {formatCurrency(rate, toll.currency)}</li>)}
+                        </ul>}
                       </div>
-                      <span className="shrink-0 tabular-nums font-medium">{formatCurrency(toll.calculatedToll, toll.currency)}</span>
+                      <span className="shrink-0 text-right tabular-nums font-medium">{formatCurrency(toll.calculatedToll, toll.currency)}
+                        {toll.chargeBasis && <span className="block text-xs font-normal text-muted-foreground">{PAYMENT_LABEL[toll.chargeBasis] ?? toll.chargeBasis}</span>}
+                      </span>
                     </li>
                   ))}
                 </ul>

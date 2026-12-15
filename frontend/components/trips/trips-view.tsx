@@ -16,6 +16,7 @@ import { getErrorMessage } from '@/lib/errors';
 import { formatCurrency, formatDateTime, formatDuration, formatInteger, formatKm } from '@/lib/format';
 import { api, isHttpMode } from '@/services/api';
 import type { GpsQuality, SortDirection, TripSortKey, TripStatus } from '@/types';
+import { TripBookmarkButton } from './trip-bookmark-button';
 
 const STATUS_OPTIONS: Array<{ value: TripStatus | 'all'; label: string }> = [
   { value: 'all', label: 'All statuses' },
@@ -39,11 +40,17 @@ const QUALITY_TONE: Record<GpsQuality, Tone> = {
 };
 
 const PAGE_SIZE = 12;
+const VIEWS = [
+  { value: 'charged', label: 'Charged trips' },
+  { value: 'all', label: 'All trips' },
+  { value: 'bookmarked', label: 'Bookmarked' },
+] as const;
 
 export function TripsView() {
   const { filters } = useDateRange();
   const [vehicleId, setVehicleId] = useState('all');
   const [status, setStatus] = useState<TripStatus | 'all'>('all');
+  const [view, setView] = useState<typeof VIEWS[number]['value']>('charged');
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
   const [sortBy, setSortBy] = useState<TripSortKey>('startTime');
@@ -54,12 +61,18 @@ export function TripsView() {
 
   const scope = {
     vehicleId: vehicleId === 'all' ? undefined : vehicleId,
-    status,
+    status: view === 'charged' ? undefined : status,
     search: search.trim() || undefined,
+    charged: view === 'charged' || undefined,
+    bookmarked: view === 'bookmarked' || undefined,
   };
 
   const trips = useTrips({ ...scope, page, pageSize: PAGE_SIZE, sortBy, sortDir });
-  const summary = useTripSummary(scope.vehicleId);
+  const summary = useTripSummary(scope);
+  const pageCount = trips.data?.pageCount;
+  useEffect(() => {
+    if (!trips.isLoading && pageCount !== undefined && page > Math.max(1, pageCount)) setPage(Math.max(1, pageCount));
+  }, [page, pageCount, trips.isLoading]);
   const vehicles = useVehicleConfig();
   const vehicleNames = useMemo(
     () => new Map((vehicles.data ?? []).map((vehicle) => [vehicle.id, vehicle.name])),
@@ -86,7 +99,7 @@ export function TripsView() {
   async function exportCsv() {
     setExporting(true);
     try {
-      const blob = await api.exportTrips({ ...filters, ...(isHttpMode ? { vehicleId: scope.vehicleId } : scope) });
+      const blob = await api.exportTrips({ ...filters, ...scope });
       downloadBlob(blob, 'trips.csv');
     } catch (error) {
       toast.error(getErrorMessage(error, 'Could not export trips.'));
@@ -103,12 +116,17 @@ export function TripsView() {
         actions={
           <Button variant="outline" onClick={() => void exportCsv()} disabled={exporting}>
             <Download aria-hidden />
-            Export CSV
+            {isHttpMode ? 'Export completed CSV' : 'Export CSV'}
           </Button>
         }
       />
 
-      <DataState data={summary.data} error={summary.error} onRetry={() => void summary.mutate()} rows={2} loadingLabel="Loading trip summary">
+      <div role="group" aria-label="Trip views" className="inline-flex max-w-full flex-wrap rounded-lg bg-secondary p-1">
+        {VIEWS.map(({ value, label }) => <Button key={value} type="button" size="sm" variant="ghost" aria-pressed={view === value}
+          className="aria-pressed:bg-card aria-pressed:shadow-sm" onClick={() => changeFilter(setView)(value)}>{label}</Button>)}
+      </div>
+
+      <DataState data={summary.isLoading ? undefined : summary.data} error={summary.error} onRetry={() => void summary.mutate()} rows={2} loadingLabel="Loading trip summary">
         {(stats) => (
           <section aria-label="Trip summary" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             <KpiCard label="Trips" value={formatInteger(stats.totalTrips)} icon={Route} tone="blue" />
@@ -132,7 +150,7 @@ export function TripsView() {
             </option>
           ))}
         </select>
-        <label htmlFor="trip-status" className="sr-only">
+        {view !== 'charged' && <><label htmlFor="trip-status" className="sr-only">
           Status
         </label>
         <select
@@ -146,14 +164,14 @@ export function TripsView() {
               {option.label}
             </option>
           ))}
-        </select>
+        </select></>}
       </div>
 
-      <DataState data={trips.data} error={trips.error} onRetry={() => void trips.mutate()} rows={8} loadingLabel="Loading trips">
+      <DataState data={trips.isLoading ? undefined : trips.data} error={trips.error} onRetry={() => void trips.mutate()} rows={8} loadingLabel="Loading trips">
         {(result) =>
           result.items.length === 0 ? (
             <>
-              <EmptyState title="No trips on this page" description="Try another period, vehicle, or status." />
+              <EmptyState title={view === 'charged' ? 'No charged trips match your filters' : view === 'bookmarked' ? 'No bookmarked trips match your filters' : 'No trips match your filters'} />
               {result.page > 1 && <Pagination page={result.page} pageCount={result.pageCount} total={result.total} onPageChange={setPage} />}
             </>
           ) : (
@@ -162,6 +180,7 @@ export function TripsView() {
                 <Table>
                   <TableHeader>
                     <TableRow>
+                      <TableHead className="w-12"><span className="sr-only">Bookmark</span></TableHead>
                       <SortableHead label="Started" active={sortBy === 'startTime'} direction={sortDir} onSort={() => toggleSort('startTime')} />
                       <TableHead>Vehicle</TableHead>
                       <TableHead>Route</TableHead>
@@ -169,6 +188,8 @@ export function TripsView() {
                       <SortableHead label="Duration" active={sortBy === 'durationMinutes'} direction={sortDir} onSort={() => toggleSort('durationMinutes')} />
                       <TableHead className="text-right">Tolls</TableHead>
                       <SortableHead label="Cost" active={sortBy === 'tollCost'} direction={sortDir} onSort={() => toggleSort('tollCost')} className="text-right" />
+                      <TableHead className="text-right">Min toll</TableHead>
+                      <TableHead className="text-right">Max toll</TableHead>
                       <TableHead>GPS</TableHead>
                       <TableHead>Status</TableHead>
                     </TableRow>
@@ -176,8 +197,9 @@ export function TripsView() {
                   <TableBody>
                     {result.items.map((trip) => (
                       <TableRow key={trip.id}>
+                        <TableCell><TripBookmarkButton tripId={trip.id} bookmarked={trip.bookmarked} compact /></TableCell>
                         <TableCell className="whitespace-nowrap">
-                          <Link href={`/trips/${trip.id}`} className="font-medium text-primary underline-offset-4 hover:underline">
+                          <Link href={`/trips/${encodeURIComponent(trip.id)}`} className="font-medium text-primary underline-offset-4 hover:underline">
                             {formatDateTime(trip.startTime)}
                           </Link>
                         </TableCell>
@@ -188,7 +210,9 @@ export function TripsView() {
                         <TableCell className="whitespace-nowrap">{formatKm(trip.distanceKm)}</TableCell>
                         <TableCell className="whitespace-nowrap">{formatDuration(trip.durationMinutes)}</TableCell>
                         <TableCell className="text-right tabular-nums">{formatInteger(trip.tollCount)}</TableCell>
-                        <TableCell className="text-right font-medium tabular-nums">{formatCurrency(trip.tollCost, trip.currency, trip.costs)}</TableCell>
+                        <TableCell className="text-right font-medium tabular-nums">{formatCurrency(trip.tollCost ?? trip.costs?.[0]?.cost ?? null, trip.currency ?? trip.costs?.[0]?.currency ?? null, trip.costs)}</TableCell>
+                        <TableCell className="whitespace-nowrap text-right tabular-nums">{trip.tollChargeRanges?.map(({ min, currency }) => formatCurrency(min, currency)).join(' · ') || formatCurrency(null)}</TableCell>
+                        <TableCell className="whitespace-nowrap text-right tabular-nums">{trip.tollChargeRanges?.map(({ max, currency }) => formatCurrency(max, currency)).join(' · ') || formatCurrency(null)}</TableCell>
                         <TableCell>
                           <StatusBadge tone={QUALITY_TONE[trip.gpsQuality]}>
                             {trip.gpsQuality.charAt(0).toUpperCase() + trip.gpsQuality.slice(1)}

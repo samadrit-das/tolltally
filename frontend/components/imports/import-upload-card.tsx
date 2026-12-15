@@ -1,44 +1,59 @@
 'use client';
 
 import { useState, type FormEvent } from 'react';
+import { LoaderCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { SectionCard } from '@/components/shared/ui-kit';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Progress } from '@/components/ui/progress';
 import { refreshAllData } from '@/hooks/use-tolltally';
 import { downloadBlob } from '@/lib/download';
 import { getErrorMessage } from '@/lib/errors';
+import { formatInteger } from '@/lib/format';
 import { api, isHttpMode } from '@/services/api';
-import { backendOperations } from '@/services/http-api';
+import type { UploadProgressCallback } from '@/services/contract';
+import { backendOperations, type ActiveImport } from '@/services/http-api';
 import type { ImportKind, ImportResult } from '@/types';
+import { TripProgress } from './trip-progress';
 
 type UploadKind = Extract<ImportKind, 'vehicles' | 'gps'>;
 
 interface ImportUploadCardProps {
   kind: UploadKind;
+  activeImport: ActiveImport | null;
   title: string;
   description: string;
   onImported: (result: ImportResult) => void;
 }
 
-const UPLOADERS: Record<UploadKind, (file: File) => Promise<ImportResult>> = {
-  vehicles: (file) => api.importVehicles(file),
-  gps: (file) => api.importGps(file),
+const UPLOADERS: Record<UploadKind, (file: File, onProgress: UploadProgressCallback) => Promise<ImportResult>> = {
+  vehicles: (file, onProgress) => api.importVehicles(file, onProgress),
+  gps: (file, onProgress) => api.importGps(file, onProgress),
 };
 
-export function ImportUploadCard({ kind, title, description, onImported }: ImportUploadCardProps) {
+export function ImportUploadCard({ kind, activeImport, title, description, onImported }: ImportUploadCardProps) {
   const [file, setFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadPercent, setUploadPercent] = useState<number | null>(0);
   const [serverPath, setServerPath] = useState(false);
   const inputId = `${kind}-file`;
   const extension = isHttpMode && kind === 'gps' ? 'parquet' : 'csv';
+  const hasUpload = isHttpMode && !serverPath;
+  const processing = uploading && (!hasUpload || uploadPercent === 100);
+  const fileLabel = kind === 'gps' ? 'GPS file' : 'vehicle file';
+  const progress = activeImport?.kind === kind ? activeImport : null;
+  const stageLabel = progress?.stage === 'detecting' ? 'Detecting trips…'
+    : progress?.stage === 'saving' ? 'Saving to MongoDB…'
+    : progress ? 'Validating file…' : `Processing ${fileLabel}…`;
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
-    if (!serverPath && !file) return;
+    if (uploading || activeImport || (!serverPath && !file)) return;
 
+    setUploadPercent(0);
     setUploading(true);
     try {
       const values = new FormData(form);
@@ -47,9 +62,13 @@ export function ImportUploadCard({ kind, title, description, onImported }: Impor
         file_path: String(values.get('file-path')).trim(),
         vehicle_id: String(values.get('vehicle-id') ?? '').trim() || undefined,
         batch_size: batchSize ? Number(batchSize) : undefined,
-      }) : await UPLOADERS[kind](file!);
-      const { counts, state, fileName } = result.job;
-      const message = `${fileName}: ${counts.validRecords} processed, ${counts.invalidRecords} rejected.`;
+      }) : await UPLOADERS[kind](file!, setUploadPercent);
+      const { counts, state, fileName, storedCounts } = result.job;
+      const written = storedCounts ? `${formatInteger(storedCounts.inserted ?? 0)} inserted, ${formatInteger(storedCounts.updated ?? 0)} updated, ${formatInteger(storedCounts.alreadyPresent ?? 0)} already in MongoDB` : `${formatInteger(counts.validRecords)} processed`;
+      const trips = kind === 'gps' && storedCounts?.tripsDetected != null
+        ? ` ${formatInteger(storedCounts.tripsDetected)} trips detected · ${formatInteger(storedCounts.tripsInserted ?? 0)} inserted · ${formatInteger(storedCounts.tripsUpdated ?? 0)} updated.`
+        : '';
+      const message = `${fileName}: ${written}, ${formatInteger(counts.invalidRecords)} rejected.${trips}`;
       if (state === 'failed') toast.error(result.job.issues[0]?.message ?? message);
       else if (state === 'partial' || state === 'completed_with_warnings') toast.warning(message);
       else toast.success(message);
@@ -107,9 +126,33 @@ export function ImportUploadCard({ kind, title, description, onImported }: Impor
             onChange={(event) => setFile(event.target.files?.[0] ?? null)}
           />
         </div>}
-        <Button type="submit" disabled={(!serverPath && !file) || uploading}>
-          {uploading ? 'Importing…' : 'Import file'}
+        <Button type="submit" disabled={(!serverPath && !file) || uploading || activeImport !== null}>
+          {uploading || progress ? 'Importing…' : 'Import file'}
         </Button>
+        {(uploading || progress) && (
+          <div className="space-y-2 text-sm">
+            <div className="flex items-center justify-between gap-3">
+              <span role="status" className="flex items-center gap-2">
+                <LoaderCircle aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />
+                {processing || progress ? stageLabel : `Uploading ${fileLabel}…`}
+              </span>
+              {uploading && hasUpload && uploadPercent !== null && (
+                <span className="text-muted-foreground tabular-nums">
+                  {processing ? '100% uploaded' : `${uploadPercent}%`}
+                </span>
+              )}
+            </div>
+            {uploading && hasUpload && uploadPercent !== null && !progress?.detection && (
+              <Progress value={uploadPercent} aria-label={`${fileLabel} upload progress`} />
+            )}
+            {progress && <div className="space-y-1 text-muted-foreground">
+              <p className="break-all">{progress.file}</p>
+              <p className="tabular-nums">{kind === 'gps' && 'GPS rows · '}{formatInteger(progress.inserted)} inserted · {formatInteger(progress.updated)} updated · {formatInteger(progress.alreadyPresent)} already in MongoDB</p>
+              {progress.detection ? <TripProgress counts={progress.detection} />
+                : progress.stage === 'detecting' && <p>{formatInteger(progress.tripsSaved)} trips saved</p>}
+            </div>}
+          </div>
+        )}
       </form>
     </SectionCard>
   );

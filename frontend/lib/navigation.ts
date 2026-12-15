@@ -5,7 +5,7 @@ import {
   Receipt,
   Route,
   SlidersHorizontal,
-  Sparkles,
+  Search,
   Truck,
   type LucideIcon,
 } from 'lucide-react';
@@ -62,11 +62,11 @@ export const NAV_ITEMS: NavItem[] = [
     usesDateRange: false,
   },
   {
-    href: '/intelligence',
-    label: 'Toll Intelligence',
-    description: 'Cost drivers, GPS health and estimated route opportunities',
-    icon: Sparkles,
-    usesDateRange: true,
+    href: '/toll-explorer',
+    label: 'Toll Explorer',
+    description: 'Browse tolls and trips by date or vehicle',
+    icon: Search,
+    usesDateRange: false,
   },
   {
     href: '/reports',

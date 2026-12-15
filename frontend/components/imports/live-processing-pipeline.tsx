@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { LoaderCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import useSWR from 'swr';
 import { DataState } from '@/components/shared/data-state';
@@ -9,7 +10,9 @@ import { Button } from '@/components/ui/button';
 import { refreshAllData, useVehicleConfig } from '@/hooks/use-tolltally';
 import { downloadBlob } from '@/lib/download';
 import { getErrorMessage } from '@/lib/errors';
-import { backendOperations, type TollJob } from '@/services/http-api';
+import { formatInteger } from '@/lib/format';
+import { backendOperations, type ActiveImport, type DetectionResult, type TollJob } from '@/services/http-api';
+import { TripProgress } from './trip-progress';
 
 const active = (job: TollJob) => job.status === 'queued' || job.status === 'running';
 const labels: Record<TollJob['status'], string> = {
@@ -28,13 +31,39 @@ async function download(id: string) {
   }
 }
 
-export function LiveProcessingPipeline() {
-  const jobs = useSWR('toll-jobs', backendOperations.getTollJobs, { refreshInterval: 2500 });
+export function LiveProcessingPipeline({ activeImport }: { activeImport: ActiveImport | null }) {
+  const jobs = useSWR('toll-jobs', backendOperations.getTollJobs, {
+    errorRetryCount: 3,
+  });
+  const { mutate: updateJobs } = jobs;
   const vehicles = useVehicleConfig();
   const [scope, setScope] = useState<'all' | 'selected'>('all');
   const [selection, setSelection] = useState<string[]>([]);
   const [starting, setStarting] = useState(false);
+  const [pending, setDetecting] = useState(false);
+  const recalculation = activeImport?.kind === 'recalculation';
+  const detecting = pending || recalculation;
+  const importing = activeImport !== null;
+  const [detection, setDetection] = useState<DetectionResult | null>(null);
+  const [awaitingSnapshot, setAwaitingSnapshot] = useState(false);
+  const [streamVersion, setStreamVersion] = useState(0);
+  const [connection, setConnection] = useState<'live' | 'reconnecting' | 'unavailable'>('live');
   const watched = useRef(new Set<string>());
+  const shouldStream = awaitingSnapshot || jobs.data?.some(active) === true;
+  const detectionIssues = detection?.vehicles.filter((vehicle) => vehicle.status !== 'completed' && vehicle.status !== 'no_data') ?? [];
+
+  useEffect(() => {
+    if (!shouldStream) return;
+
+    const source = backendOperations.openTollJobEvents();
+    source.onopen = () => setConnection('live');
+    source.onerror = () => setConnection(source.readyState === EventSource.CLOSED ? 'unavailable' : 'reconnecting');
+    source.addEventListener('jobs', (event: MessageEvent<string>) => {
+      void updateJobs(JSON.parse(event.data) as TollJob[], { revalidate: false });
+      setAwaitingSnapshot(false);
+    });
+    return () => source.close();
+  }, [shouldStream, streamVersion, updateJobs]);
 
   useEffect(() => {
     for (const job of jobs.data ?? []) {
@@ -43,7 +72,7 @@ export function LiveProcessingPipeline() {
         void refreshAllData();
       }
     }
-  }, [jobs.data]);
+  }, [jobs.data, awaitingSnapshot]);
 
   async function run(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -51,7 +80,8 @@ export function LiveProcessingPipeline() {
     try {
       const result = await backendOperations.startTollJob(scope === 'all' ? 'all' : selection.join(','));
       watched.current.add(result.id);
-      void jobs.mutate();
+      setAwaitingSnapshot(true);
+      setStreamVersion((version) => version + 1);
     } catch (error) {
       toast.error(getErrorMessage(error, 'Could not start toll calculation.'));
     } finally {
@@ -59,8 +89,44 @@ export function LiveProcessingPipeline() {
     }
   }
 
+  async function recalculateTrips() {
+    setDetecting(true);
+    setDetection(null);
+    try {
+      setDetection(await backendOperations.detectTrips({ vehicles: 'all' }));
+      void refreshAllData();
+    } catch (error) {
+      toast.error(getErrorMessage(error, 'Could not recalculate trips.'));
+    } finally {
+      setDetecting(false);
+    }
+  }
+
   return (
-    <SectionCard title="Processing pipeline" description="Calculate tolls in the background for trips saved during GPS import.">
+    <SectionCard title="Processing pipeline">
+      <section className="mb-5 space-y-3 border-b border-border pb-5">
+        <p className="text-sm text-muted-foreground">Rebuild trips from stored GPS across all vehicles and dates.</p>
+        <Button type="button" variant="outline" disabled={detecting || importing || starting || shouldStream}
+          onClick={() => void recalculateTrips()}>
+          {detecting && <LoaderCircle aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />}
+          {detecting ? 'Recalculating trips…' : 'Recalculate all trips'}
+        </Button>
+        <div className="text-sm text-muted-foreground">
+          {detecting && (recalculation && activeImport.detection
+            ? <TripProgress counts={activeImport.detection} />
+            : <span role="status">Reading stored GPS and saving trips…</span>)}
+          {!detecting && detection && <span role="status">{detection.vehicles.length === 0 ? 'No stored GPS data found.' :
+            `${formatInteger(detection.total_trips_detected)} trips detected across ${formatInteger(detection.vehicles.length)} vehicles · ${formatInteger(detection.total_inserted)} inserted · ${formatInteger(detection.total_updated)} updated · ${formatInteger(detection.total_trips_saved)} saved${detectionIssues.length ? ` · ${formatInteger(detectionIssues.length)} vehicles with errors` : ''}`}</span>}
+        </div>
+        {!detecting && detectionIssues.length > 0 && (
+          <details className="text-sm text-muted-foreground">
+            <summary className="cursor-pointer">View vehicle errors</summary>
+            <ul className="mt-1 list-disc pl-5">
+              {detectionIssues.map((vehicle) => <li key={vehicle.vehicle_id}>{vehicle.vehicle_id} · {vehicle.details ?? vehicle.status}</li>)}
+            </ul>
+          </details>
+        )}
+      </section>
       <form onSubmit={(event) => void run(event)} className="space-y-4">
         <fieldset className="flex flex-wrap gap-4 text-sm">
           <legend className="mb-2 font-medium">Calculate tolls for</legend>
@@ -84,12 +150,24 @@ export function LiveProcessingPipeline() {
             </fieldset>}
           </DataState>
         )}
-        <Button type="submit" disabled={starting || (scope === 'selected' && (!selection.length || selection.length > 50))}>
-          {starting ? 'Queuing?' : 'Calculate tolls'}
+        <Button type="submit" disabled={detecting || starting || (scope === 'selected' && (!selection.length || selection.length > 50))}>
+          {starting && <LoaderCircle aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />}
+          {starting ? 'Queuing…' : 'Calculate tolls'}
         </Button>
       </form>
       <div className="mt-6">
-        <h3 className="mb-2 text-sm font-medium">Toll processing history</h3>
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-medium">Toll processing history</h3>
+          <Button type="button" variant="outline" size="sm" onClick={() => {
+            void updateJobs();
+            if (shouldStream && connection === 'unavailable') setStreamVersion((version) => version + 1);
+          }}>Refresh status</Button>
+        </div>
+        {shouldStream && connection !== 'live' && (
+          <p role="status" className="mb-2 text-sm text-muted-foreground">
+            {connection === 'reconnecting' ? 'Reconnecting to live job updates…' : 'Live job updates are unavailable. Use Refresh status to check progress.'}
+          </p>
+        )}
         <DataState data={jobs.data} error={jobs.error} onRetry={() => void jobs.mutate()} rows={2} loadingLabel="Loading toll jobs">
           {(rows) => rows.length === 0 ? <p className="text-sm text-muted-foreground">No toll calculations yet.</p> : (
             <ul className="divide-y">
@@ -97,11 +175,15 @@ export function LiveProcessingPipeline() {
                 <li key={job.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
                   <div className="min-w-0 text-sm">
                     <p className="break-words font-medium">{job.vehicles === 'all' ? 'All vehicles' : job.vehicles}</p>
-                    <p className="text-muted-foreground">{job.processed} / {job.total} trips processed ? {job.failed} failed</p>
+                    <p className="text-muted-foreground">{formatInteger(job.processed)} / {formatInteger(job.total)} trips processed · {formatInteger(job.failed)} failed</p>
+                    {job.tolls_saved !== undefined && <p className="text-muted-foreground">{formatInteger(job.tolls_saved)} tolls saved</p>}
                     {active(job) && <progress className="mt-1 w-full" value={job.processed} max={Math.max(1, job.total)}
                       aria-label="Trips processed" />}
                   </div>
-                  <StatusBadge tone={active(job) ? 'blue' : job.failed ? 'peach' : 'mint'}>{labels[job.status]}</StatusBadge>
+                  <StatusBadge tone={active(job) ? 'blue' : job.failed ? 'peach' : 'mint'}>
+                    {active(job) && <LoaderCircle aria-hidden="true" className="size-3 animate-spin motion-reduce:animate-none" />}
+                    {labels[job.status]}
+                  </StatusBadge>
                   {!active(job) && <Button type="button" variant="outline" size="sm" onClick={() => void download(job.id)}>Download report</Button>}
                 </li>
               ))}

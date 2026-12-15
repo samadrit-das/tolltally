@@ -1,4 +1,4 @@
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{extract::{Path, State}, http::StatusCode, Json};
 use chrono::DateTime;
 use futures::TryStreamExt;
 use mongodb::{
@@ -22,9 +22,9 @@ pub struct ProcessRequest {
 }
 
 #[derive(Debug)]
-struct Failure {
-    code: &'static str,
-    message: String,
+pub(crate) struct Failure {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
 }
 
 impl Failure {
@@ -67,14 +67,14 @@ pub fn coordinates(csv: &str) -> Result<Vec<[f64; 2]>, &'static str> {
     Ok(coordinates)
 }
 
-fn value<'a>(object: &'a Value, keys: &[&str]) -> &'a Value {
+pub(crate) fn value<'a>(object: &'a Value, keys: &[&str]) -> &'a Value {
     keys.iter()
         .map(|key| &object[*key])
         .find(|value| !value.is_null())
         .unwrap_or(&Value::Null)
 }
 
-fn time(value: &Value) -> Option<bson::DateTime> {
+pub(crate) fn time(value: &Value) -> Option<bson::DateTime> {
     let millis = if let Some(text) = value.as_str() {
         DateTime::parse_from_rfc3339(text).ok()?.timestamp_millis()
     } else {
@@ -89,7 +89,7 @@ fn time(value: &Value) -> Option<bson::DateTime> {
     Some(bson::DateTime::from_millis(millis))
 }
 
-fn point(object: &Value) -> Option<[f64; 2]> {
+pub(crate) fn point(object: &Value) -> Option<[f64; 2]> {
     let coords = &object["point"]["geometry"]["coordinates"];
     let lon = value(object, &["lng", "lon", "longitude"])
         .as_f64()
@@ -100,7 +100,7 @@ fn point(object: &Value) -> Option<[f64; 2]> {
     ((-180.0..=180.0).contains(&lon) && (-90.0..=90.0).contains(&lat)).then_some([lon, lat])
 }
 
-fn event_time(object: &Value) -> Option<bson::DateTime> {
+pub(crate) fn event_time(object: &Value) -> Option<bson::DateTime> {
     time(value(
         object,
         &["timestamp_formatted", "timestamp", "time", "arrivalTime"],
@@ -120,8 +120,7 @@ fn price(value: &Value) -> Option<f64> {
     (amount.is_finite() && amount >= 0.0).then_some(amount)
 }
 
-fn charge(event: &Value) -> Option<(f64, &'static str)> {
-    [
+const PRICE_FIELDS: [&str; 8] = [
         "tagCost",
         "tagPriCost",
         "cashCost",
@@ -130,17 +129,20 @@ fn charge(event: &Value) -> Option<(f64, &'static str)> {
         "cost",
         "tagSecCost",
         "creditCardCost",
-    ]
+    ];
+
+fn charge(event: &Value) -> Option<(f64, &'static str)> {
+    PRICE_FIELDS
     .into_iter()
     .find_map(|key| price(&event[key]).map(|amount| (amount, key)))
 }
 
-struct Normalized {
-    events: Vec<Document>,
-    totals: Document,
+pub(crate) struct Normalized {
+    pub(crate) events: Vec<Document>,
+    pub(crate) totals: Document,
 }
 
-fn normalize(body: &Value, trip: &Document, hash: &str) -> Result<Normalized, Failure> {
+pub(crate) fn normalize(body: &Value, trip: &Document, hash: &str) -> Result<Normalized, Failure> {
     let invalid = |message| Failure::new("INVALID_UPSTREAM_RESPONSE", message);
     if body.get("status").is_some_and(|status| {
         !status
@@ -186,6 +188,11 @@ fn normalize(body: &Value, trip: &Document, hash: &str) -> Result<Normalized, Fa
             .or(route_currency)
             .ok_or_else(|| invalid("A toll event has no currency"))?
             .to_uppercase();
+        let payment_rates: Document = PRICE_FIELDS.into_iter().filter(|key| *key != "cost").filter_map(|key| {
+            let amount = &event[key];
+            let same_currency = amount["currency"].as_str().is_none_or(|code| code.eq_ignore_ascii_case(&currency));
+            price(amount).filter(|_| same_currency).map(|amount| (key.to_owned(), Bson::Double(amount)))
+        }).collect();
         let entry = value(event, &["entry", "start"]);
         let exit = value(event, &["exit", "end"]);
         let entry_name = entry["name"]
@@ -224,6 +231,7 @@ fn normalize(body: &Value, trip: &Document, hash: &str) -> Result<Normalized, Fa
             "toll_type": toll_type, "provider_type": provider_type,
             "provider_id": bson::to_bson(&event["id"]).map_err(|_| invalid("Invalid upstream toll ID"))?,
             "charge": charge, "charge_basis": basis, "currency": currency, "timestamp": timestamp, "date": date,
+            "payment_rates": payment_rates,
             "entry_name": entry_name, "exit_name": exit_name, "entry_time": entry_time, "exit_time": exit_time,
             "entry_coordinates": point(entry).map(|p| p.to_vec()),
             "exit_coordinates": point(exit).map(|p| p.to_vec()),
@@ -249,14 +257,40 @@ fn normalize(body: &Value, trip: &Document, hash: &str) -> Result<Normalized, Fa
         1 => totals.values().next().map(|total| total.0),
         _ => None,
     };
+    let price_range = currency.and_then(|currency| {
+        let first = records.first()?.get_document("payment_rates").ok()?;
+        let totals: Vec<f64> = first.keys().filter_map(|method| {
+            records.iter().map(|event| event.get_document("payment_rates").ok()?.get_f64(method).ok()).sum::<Option<f64>>()
+        }).collect();
+        (totals.len() >= 2).then(|| doc! {"currency": currency,
+            "min": totals.iter().copied().reduce(f64::min), "max": totals.iter().copied().reduce(f64::max)})
+    });
+    let mut stored_route = doc! {"polyline": route["polyline"].as_str().or_else(|| route["geometry"].as_str())};
+    if route["geometry"]["type"] == "LineString" {
+        if let Ok(geometry) = bson::to_bson(&route["geometry"]) {
+            stored_route.insert("geometry", geometry);
+        }
+    }
     Ok(Normalized {
         events: records,
         totals: doc! {
             "toll_cost": cost, "currency": currency, "cost_by_currency": breakdown,
             "toll_count": events.len() as i64,
-            "route": {"polyline": route["polyline"].as_str().or_else(|| route["geometry"].as_str())},
+            "route": stored_route,
+            "toll_price_range": price_range,
         },
     })
+}
+
+pub(crate) fn stored_payment_details(trip: &Document, hash: &str, body: &str, events: &mut [Document]) -> Option<Bson> {
+    let normalized = normalize(&serde_json::from_str(body).ok()?, trip, hash).ok()?;
+    for event in events {
+        if let Some(rates) = normalized.events.iter().find(|candidate| candidate.get("toll_id") == event.get("toll_id"))
+            .and_then(|candidate| candidate.get("payment_rates")) {
+            event.insert("payment_rates", rates.clone());
+        }
+    }
+    normalized.totals.get("toll_price_range").cloned()
 }
 
 fn log_upstream(
@@ -295,7 +329,7 @@ fn log_upstream(
     );
 }
 
-async fn request(
+pub(crate) async fn request(
     client: &reqwest::Client,
     url: &str,
     csv: &str,
@@ -465,23 +499,24 @@ async fn process_trip(
     let csv = trip
         .get_str("gps_csv")
         .map_err(|_| invalid("Trip has no GPS CSV"))?;
-    let vehicle = trip
-        .get_str("tollguru_type")
-        .map_err(|_| invalid("Trip has no TollGuru vehicle type"))?;
     let vehicle_id = trip
         .get_str("vehicle_id")
         .map_err(|_| invalid("Trip has no vehicle ID"))?;
     coordinates(csv).map_err(invalid)?;
-    if db
+    let config = db
         .collection::<Document>("vehicles")
         .find_one(doc! {"vehicle_id": vehicle_id})
         .await
         .map_err(database_error)?
-        .is_none()
-    {
-        return Err(invalid("Vehicle configuration is missing"));
+        .ok_or_else(|| invalid("Vehicle configuration is missing"))?;
+    let vehicle = crate::vehicle_settings::configured_class(&config)
+        .or_else(|| trip.get_str("tollguru_type").ok()).ok_or_else(|| invalid("Trip has no TollGuru vehicle type"))?;
+    let revision = config.get_str("toll_config_revision").ok();
+    let mut inputs = vec![csv, vehicle, url, "osrm", "isAsync=false"];
+    if let Some(revision) = revision {
+        inputs.push(revision);
     }
-    let hash = api::fingerprint(&[csv, vehicle, url, "osrm", "isAsync=false"]);
+    let hash = api::fingerprint(&inputs);
     let key = doc! {"trip_id": id, "request_hash": &hash};
     let cached = responses
         .find_one(key.clone())
@@ -520,14 +555,18 @@ async fn process_trip(
             .map_err(database_error)?;
     }
     let count = events.len();
-    let obsolete = doc! {"trip_id": id, "request_hash": {"$ne": &hash}};
     if trip.get_str("status").ok() == Some("completed")
         && trip.get_str("request_hash").ok() == Some(&hash)
     {
-        if let Err(error) = tolls.delete_many(obsolete).await {
-            api::internal(error);
-        }
         return Ok((true, count));
+    }
+    if let Ok(previous) = trip.get_str("request_hash") {
+        let snapshot: Document = ["vehicle_id", "trip_id", "date", "request_hash", "toll_count", "toll_cost", "currency", "cost_by_currency",
+            "toll_price_range", "priced_vehicle_type", "tollguru_type", "toll_config_revision", "updated_at"].into_iter()
+            .filter_map(|field| trip.get(field).map(|value| (field.to_owned(), value.clone()))).collect();
+        db.collection::<Document>("trip_toll_history").update_one(
+            doc! {"_id": api::fingerprint(&[id, previous])}, doc! {"$setOnInsert": snapshot},
+        ).upsert(true).await.map_err(database_error)?;
     }
     for event in events {
         tolls
@@ -540,7 +579,8 @@ async fn process_trip(
             .map_err(database_error)?;
     }
     totals.extend(
-        doc! {"status": "completed", "request_hash": &hash, "updated_at": bson::DateTime::now()},
+        doc! {"status": "completed", "request_hash": &hash, "updated_at": bson::DateTime::now(),
+            "priced_vehicle_type": vehicle, "toll_config_revision": revision},
     );
     let result = trips
         .update_one(
@@ -556,10 +596,21 @@ async fn process_trip(
             "Trip changed during toll processing",
         ));
     }
-    if let Err(error) = tolls.delete_many(obsolete).await {
-        api::internal(error);
-    }
     Ok((cached.is_some(), count))
+}
+
+pub async fn recalculate(State(db): State<Database>, Path(id): Path<String>) -> Result<Json<Value>, Error> {
+    let _processing = api::PROCESSING.try_lock().map_err(|_| (StatusCode::CONFLICT, "Trip or toll processing is already running".into()))?;
+    let trip = db.collection::<Document>("trips").find_one(doc! {"trip_id": &id, "status": {"$ne": "superseded"}})
+        .await.map_err(api::internal)?.ok_or_else(|| api::not_found("Trip does not exist"))?;
+    if trip.get_bool("ticket_split_generated") == Ok(true) {
+        return Err((StatusCode::CONFLICT, "This trip is managed by ticket-aware pricing".into()));
+    }
+    let (client, url) = client()?;
+    let mut remaining = 3;
+    let (cached, count) = process_trip(&db, &client, &url, &trip, &mut remaining).await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.message))?;
+    Ok(Json(json!({"trip_id": id, "status": "completed", "cached": cached, "toll_count": count, "api_calls": 3 - remaining})))
 }
 
 pub async fn process(
@@ -586,7 +637,7 @@ pub(crate) fn trip_filter(input: &ProcessRequest) -> Result<Document, Error> {
             "Provide 1 to 50 comma-separated vehicle IDs or all",
         ));
     }
-    let mut filter = doc! {"status": {"$ne": "superseded"}};
+    let mut filter = doc! {"status": {"$ne": "superseded"}, "ticket_split_generated": {"$ne": true}};
     if !input.vehicles.trim().eq_ignore_ascii_case("all") {
         filter.insert(
             "vehicle_id",
@@ -616,6 +667,9 @@ pub(crate) fn client() -> Result<(reqwest::Client, String), Error> {
 }
 
 async fn persist_failure(db: &Database, trip: &Document, id: &str, error: &Failure) -> bool {
+    if trip.get_str("status").ok() == Some("completed") {
+        return false;
+    }
     let trips = db.collection::<Document>("trips");
     let details = doc! {"code": error.code, "message": &error.message};
     trips.update_one(doc! {"trip_id": id, "source_hash": trip.get("source_hash").cloned(),

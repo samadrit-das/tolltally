@@ -34,6 +34,8 @@ import type {
   VehicleSummary,
 } from '@/types';
 
+export type UploadProgressCallback = (percent: number | null) => void;
+
 export interface TollTallyAPI {
   // Dashboard and analytics
   getSummary(filters: DateFilters): Promise<FleetSummary>;
@@ -54,8 +56,9 @@ export interface TollTallyAPI {
 
   // Trips
   getTrips(filters?: TripFilters): Promise<PageResult<Trip>>;
-  getTripSummary(filters?: DateFilters & { vehicleId?: string }): Promise<TripSummary>;
+  getTripSummary(filters?: TripFilters): Promise<TripSummary>;
   getTrip(id: string): Promise<TripDetails>;
+  setTripBookmark(id: string, bookmarked: boolean): Promise<{ bookmarked: boolean }>;
   getFlaggedTrips(filters?: DateFilters): Promise<Trip[]>;
   resolveFlaggedTrip(id: string): Promise<Trip>;
 
@@ -66,8 +69,8 @@ export interface TollTallyAPI {
 
   // Imports and processing
   getImportStatus(): Promise<ImportJob[]>;
-  importVehicles(file: File, onProgress?: ProgressCallback): Promise<ImportResult>;
-  importGps(file: File, onProgress?: ProgressCallback): Promise<ImportResult>;
+  importVehicles(file: File, onProgress?: UploadProgressCallback): Promise<ImportResult>;
+  importGps(file: File, onProgress?: UploadProgressCallback): Promise<ImportResult>;
   processTrips(onProgress?: ProgressCallback): Promise<ImportResult>;
   processTolls(onProgress?: ProgressCallback): Promise<ImportResult>;
 
