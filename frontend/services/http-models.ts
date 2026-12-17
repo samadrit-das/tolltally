@@ -1,4 +1,5 @@
-import type { CurrencyTotal, GpsHealthReport, ImportJob, ImportState, PageResult, TollTransaction, Trip, TripDetails, VehicleSummary } from '@/types';
+import { displayAmount, displayCurrency, displayPrice, displayRanges } from '@/lib/display-costs';
+import type { CurrencyTotal, GpsHealthReport, ImportJob, ImportState, PageResult, PricingField, PricingScenarios, TollTransaction, Trip, TripDetails, VehicleSummary } from '@/types';
 
 type Position = [number, number];
 
@@ -10,6 +11,9 @@ export interface ApiPage<T> {
 }
 
 export interface ApiSummary {
+  priced_trip_count?: number;
+  pricing_scenarios?: PricingScenarios;
+  incomplete_pricing_trips?: number;
   total_toll_cost: number | null;
   currency: string | null;
   totals_by_currency: CurrencyTotal[];
@@ -54,7 +58,7 @@ interface ApiQuality {
   max_gap_minutes?: number;
 }
 
-export interface ApiTrip {
+export interface ApiTrip extends Partial<Record<PricingField, number | null>> {
   trip_id: string;
   vehicle_id: string;
   trip_number?: number;
@@ -98,8 +102,8 @@ export interface ApiToll {
   toll_type?: TollTransaction['tollType'];
   timestamp?: string | null;
   date?: string | null;
-  charge: number;
-  currency: string;
+  charge: number | null;
+  currency: string | null;
   charge_basis?: string | null;
   payment_rates?: Record<string, number>;
   coordinates?: Position | null;
@@ -148,6 +152,8 @@ function positionLabel(point: Position | null | undefined, fallback: string) {
 }
 
 export function mapTrip(row: ApiTrip): Trip {
+  const price = displayPrice(row.toll_cost ?? null, row.currency ?? null, row.cost_by_currency);
+  const range = row.toll_price_range;
   const start = row.start_time ?? row.start ?? '';
   const end = row.end_time ?? row.end ?? '';
   const elapsed = (Date.parse(end) - Date.parse(start)) / 1000;
@@ -156,25 +162,35 @@ export function mapTrip(row: ApiTrip): Trip {
   const duplicates = quality?.duplicate_points ?? quality?.exact_duplicates ?? 0;
   const gapWarnings = (row.warnings ?? []).flatMap((warning) => typeof warning === 'object' && warning.type === 'gps_gap' ? [warning] : []);
   const gaps = quality?.gap_count ?? gapWarnings.length;
+  const fields: PricingField[] = ['minimum_toll_cost', 'maximum_toll_cost', 'express_lane_toll', 'minimum_with_express', 'maximum_with_express'];
+  const pricingScenarios: PricingScenarios = {};
+  if (row.status === 'completed') {
+    for (const field of fields) {
+      const cost = row[field];
+      if (cost == null || (!row.currency && cost !== 0)) continue;
+      pricingScenarios[field] = { totals_by_currency: row.currency ? [{ currency: row.currency, cost }] : [], known_trips: 1, unknown_trips: 0 };
+    }
+  }
   return {
     id: row.trip_id, vehicleId: row.vehicle_id,
+    pricingScenarios,
     tripNumber: row.trip_number,
     bookmarked: row.bookmarked ?? false,
     ticketSplitStatus: row.ticket_split_status,
     ticketSplitNote: row.ticket_split_note,
     pricingStale: row.toll_pricing_stale,
     pricedVehicleType: row.priced_vehicle_type ?? row.tollguru_type,
-    priceRange: row.status === 'completed' ? row.toll_price_range : null,
-    tollChargeRanges: row.toll_charge_ranges,
+    priceRange: row.status === 'completed' && range ? displayRanges([range])[0] : null,
+    tollChargeRanges: row.toll_charge_ranges && displayRanges(row.toll_charge_ranges),
     startTime: start, endTime: end,
     originName: row.origin_name ?? positionLabel(row.start_coordinates, 'Trip start'),
     destinationName: row.destination_name ?? positionLabel(row.end_coordinates, 'Trip end'),
     durationMinutes: (row.duration_seconds ?? (Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0)) / 60,
     distanceKm: row.distance_km ?? 0,
     tollCount: row.status === 'completed' ? row.toll_count ?? null : null,
-    tollCost: row.status === 'completed' ? row.toll_cost ?? null : null,
-    currency: row.status === 'completed' ? row.currency ?? null : null,
-    costs: row.status === 'completed' ? row.cost_by_currency : undefined,
+    tollCost: row.status === 'completed' ? price.cost : null,
+    currency: row.status === 'completed' ? price.currency : null,
+    costs: row.status === 'completed' ? price.costs : undefined,
     status: row.status === 'failed' ? 'processing_failed' : row.status,
     gpsQuality: invalid || gaps || duplicates || quality?.same_time_conflicts || quality?.out_of_order_dropped || quality?.isolated_spikes ? 'fair' : quality ? 'good' : 'unknown',
     invalidPoints: invalid, duplicatePoints: duplicates, gapCount: gaps,
@@ -193,8 +209,11 @@ export function mapToll(row: ApiToll): TollTransaction {
     facilityName, road: row.road ?? 'Unknown road', tollType: row.toll_type ?? 'unknown',
     detection: null, entryName: row.entry_name ?? '—', exitName: row.exit_name ?? '—',
     entryTime: row.entry_time, exitTime: row.exit_time, timestamp: row.timestamp ?? row.exit_time ?? row.entry_time ?? null,
-    calculatedToll: row.charge, currency: row.currency, status: 'calculated',
-    chargeBasis: row.charge_basis, rates: {}, paymentRates: row.payment_rates,
+    calculatedToll: row.charge != null && row.currency ? displayAmount(row.charge, row.currency) : null,
+    currency: row.currency ? displayCurrency(row.currency) : null, status: row.charge == null ? 'uncertain' : 'calculated',
+    chargeBasis: row.charge_basis, rates: {}, paymentRates: row.payment_rates && Object.fromEntries(
+      Object.entries(row.payment_rates).map(([key, amount]) => [key, row.currency ? displayAmount(amount, row.currency) : amount]),
+    ),
     lng: point?.[0] ?? null, lat: point?.[1] ?? null,
   };
 }
@@ -215,6 +234,7 @@ export function mapTripDetail(row: ApiTrip): TripDetails {
 }
 
 export function mapVehicle(row: ApiVehicle, trips: Trip[]): VehicleSummary {
+  const price = displayPrice(row.total_toll_cost, row.currency, row.totals_by_currency);
   const distance = trips.reduce((sum, trip) => sum + trip.distanceKm, 0);
   return {
     id: row.vehicle_id, name: row.name ?? row.vehicle_name ?? row.vehicle_id,
@@ -223,8 +243,8 @@ export function mapVehicle(row: ApiVehicle, trips: Trip[]): VehicleSummary {
     licensePlate: row.license_plate ?? null, vin: row.vin ?? null, transponderId: row.transponder_id ?? null,
     active: row.active ?? null, origin: 'backend', createdAt: row.created_at ?? '',
     totalTrips: row.trip_count, totalDistanceKm: distance, tollCount: row.toll_count,
-    tollExpense: row.total_toll_cost, currency: row.currency, costs: row.totals_by_currency,
-    costPerKm: distance > 0 && row.total_toll_cost !== null ? row.total_toll_cost / distance : null,
+    tollExpense: price.cost, currency: price.currency, costs: price.costs,
+    costPerKm: distance > 0 && price.cost !== null ? price.cost / distance : null,
     lastTripAt: trips[0]?.startTime ?? null, canDelete: false,
   };
 }

@@ -16,6 +16,9 @@ export type SortDirection = 'asc' | 'desc';
 export type TrendGranularity = 'day' | 'week' | 'month';
 export type Currency = string;
 export type CurrencyTotal = { currency: Currency; cost: number; toll_count?: number };
+export type PricingField = 'minimum_toll_cost' | 'maximum_toll_cost' | 'express_lane_toll' | 'minimum_with_express' | 'maximum_with_express';
+export type PricingScenario = { totals_by_currency: CurrencyTotal[]; known_trips: number; unknown_trips: number };
+export type PricingScenarios = Partial<Record<PricingField, PricingScenario>>;
 
 export interface Coordinates {
   lat: number;
@@ -106,6 +109,7 @@ export interface GpsGap {
 }
 
 export interface Trip {
+  pricingScenarios?: PricingScenarios;
   id: string;
   vehicleId: string;
   originName: string;
@@ -178,8 +182,8 @@ export interface TollTransaction {
   entryName: string;
   exitName: string;
   timestamp: string | null;
-  calculatedToll: number;
-  currency: Currency;
+  calculatedToll: number | null;
+  currency: Currency | null;
   status: TollStatus;
   rates: TollRates;
   lat: number | null;
@@ -225,6 +229,8 @@ export interface TollSummary {
 }
 
 export interface FleetSummary {
+  pricingScenarios?: PricingScenarios;
+  incompletePricingTrips?: number;
   totalVehicles: number;
   activeVehicles: number | null;
   totalTrips: number;
@@ -357,6 +363,7 @@ export interface DailyVehicleSummary {
 }
 
 export type VehicleDetails = VehicleSummary & {
+  pricingScenarios?: PricingScenarios;
   recentTrips: Trip[];
   topRoads: RoadExpense[];
   trend: TrendPoint[];

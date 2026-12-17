@@ -9,6 +9,7 @@ import { TollTrendChart } from '@/components/charts/toll-trend-chart';
 import { TollActivityMap } from '@/components/maps/toll-activity-map';
 import { DataState } from '@/components/shared/data-state';
 import { EmptyState, KpiCard, PageHeader, SectionCard } from '@/components/shared/ui-kit';
+import { DISPLAY_SCENARIOS, scenarioValue } from '@/components/shared/toll-price-scenarios';
 import { Button } from '@/components/ui/button';
 import {
   useExpenseDistribution,
@@ -18,11 +19,16 @@ import {
   useTollTrends,
   useVehicleRanking,
 } from '@/hooks/use-tolltally';
-import { formatCurrency, formatInteger, formatShortDateKey } from '@/lib/format';
+import { formatCurrency, formatShortDateKey } from '@/lib/format';
 import { isHttpMode } from '@/services/api';
 import { groupBy } from '@/services/http-analytics';
 import type { TrendGranularity } from '@/types';
 import { DashboardActivityGrid } from './dashboard-widgets';
+
+const { format: formatCount } = new Intl.NumberFormat('en-US', {
+  notation: 'compact',
+  maximumFractionDigits: 1,
+});
 
 const GRANULARITIES: Array<{ value: TrendGranularity; label: string }> = [
   { value: 'day', label: 'Daily' },
@@ -49,20 +55,23 @@ export function DashboardView() {
       <DataState data={summary.data} error={summary.error} onRetry={() => void summary.mutate()} rows={2} loadingLabel="Loading fleet metrics">
         {(fleet) => (
           <section aria-label="Key metrics" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
-            <KpiCard label="Toll expense" value={formatCurrency(fleet.totalTollExpense, fleet.currency, fleet.costs)} icon={Wallet} tone="blue" />
-            <KpiCard label="Trips" value={formatInteger(fleet.totalTrips)} hint={`${formatInteger(fleet.flaggedTrips)} ${isHttpMode ? 'failed' : 'flagged'}`} icon={Route} tone="mint" />
-            <KpiCard label={fleet.activeVehicles === null ? "Vehicles" : "Active vehicles"} value={fleet.activeVehicles === null ? formatInteger(fleet.totalVehicles) : `${fleet.activeVehicles} of ${fleet.totalVehicles}`} icon={Truck} tone="lavender" />
-            <KpiCard label="Tolls calculated" value={formatInteger(fleet.totalTolls)} icon={Receipt} tone="peach" />
-            <KpiCard label="Average per trip" value={formatCurrency(fleet.averageTollPerTrip, fleet.currency)} icon={Gauge} tone="yellow" />
-            <KpiCard label="High-cost tolls" value={formatInteger(fleet.highCostTolls)} hint={isHttpMode ? "$25 USD or more" : undefined} icon={AlertTriangle} tone="pink" />
+            {DISPLAY_SCENARIOS.map(([field, label]) => {
+              const price = fleet.pricingScenarios?.[field];
+              return <KpiCard key={field} label={label} value={scenarioValue(price, true)} hint={price?.unknown_trips ? `${formatCount(price.unknown_trips)} trips with no reported price` : undefined} icon={Wallet} tone="blue" wrapValue />;
+            })}
+            <KpiCard label="Trips" value={formatCount(fleet.totalTrips)} hint={`${formatCount(fleet.flaggedTrips)} ${isHttpMode ? 'failed' : 'flagged'}`} icon={Route} tone="mint" />
+            <KpiCard label={fleet.activeVehicles === null ? "Vehicles" : "Active vehicles"} value={fleet.activeVehicles === null ? formatCount(fleet.totalVehicles) : `${formatCount(fleet.activeVehicles)} of ${formatCount(fleet.totalVehicles)}`} icon={Truck} tone="lavender" />
+            <KpiCard label="Tolls calculated" value={formatCount(fleet.totalTolls)} icon={Receipt} tone="peach" />
+            {/* <KpiCard label="Average selected charge per trip" value={formatCurrency(fleet.averageTollPerTrip, fleet.currency)} icon={Gauge} tone="yellow" />
+            <KpiCard label="High-cost tolls" value={formatCount(fleet.highCostTolls)} hint={isHttpMode ? "$25 USD or more" : undefined} icon={AlertTriangle} tone="pink" /> */}
           </section>
         )}
       </DataState>
 
       <div className="grid gap-6 xl:grid-cols-3">
         <SectionCard
-          title="Toll expense over time"
-          description="Calculated toll spend in the selected interval."
+          title="Selected toll charges over time"
+          description="Charges use the selected payment method for each trip."
           className="xl:col-span-2"
           action={<IntervalToggle value={granularity} onChange={setGranularity} />}
         >
@@ -71,7 +80,7 @@ export function DashboardView() {
           </DataState>
         </SectionCard>
 
-        <SectionCard title="Spend by axle count" description="Share of toll expense by vehicle configuration.">
+        <SectionCard title="Selected toll charges by axle count" description="Share of recorded event charges by vehicle configuration.">
           <DataState data={expense.data} error={expense.error} onRetry={() => void expense.mutate()} rows={5} loadingLabel="Loading spend breakdown">
             {(slices) =>
               slices.length === 0 ? (
@@ -110,7 +119,7 @@ export function DashboardView() {
           </DataState>
         </SectionCard>
 
-        <SectionCard title="Top vehicles by toll spend" description="Vehicles with the highest toll expense in the period.">
+        <SectionCard title="Top vehicles by selected toll charges">
           <DataState data={ranking.data} error={ranking.error} onRetry={() => void ranking.mutate()} rows={6} loadingLabel="Loading vehicle ranking">
             {(rows) =>
               rows.length === 0 ? (

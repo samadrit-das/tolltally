@@ -10,6 +10,7 @@ import { EmptyState, PageHeader, SectionCard } from '@/components/shared/ui-kit'
 import { SELECT_CLASS } from '@/components/shared/form-styles';
 import { VehicleSearch } from '@/components/vehicles/vehicle-search';
 import { TripDetailPanel } from '@/components/trips/trip-detail-panel';
+import { useDateRange } from '@/hooks/use-date-range';
 import { isHttpMode } from '@/services/api';
 import { matchesVehicle, vehicleName, type ExplorerWindow } from '@/services/explorer-models';
 import { explorerApi } from '@/services/http-api';
@@ -63,7 +64,7 @@ function VehicleSummary({ id, window }: { id: string; window: ExplorerWindow }) 
 
 function Exploration({ mode }: { mode: Mode }) {
   const [vehicleId, setVehicleId] = useState('');
-  const [window, setWindow] = useState<ExplorerWindow>({});
+  const { filters: window } = useDateRange();
   const [page, setPage] = useState(1);
   const [trip, setTrip] = useState<string | null>(null);
   const byVehicle = mode === 'vehicle';
@@ -72,7 +73,7 @@ function Exploration({ mode }: { mode: Mode }) {
 
   return <div className="space-y-4">
     {byVehicle && <VehicleSelector value={vehicleId} onSelect={(value) => { setVehicleId(value); setPage(1); }} />}
-    {(!byVehicle || vehicleId) && <DateRangeSelector optional={byVehicle} onApply={(value) => { setWindow(value); setPage(1); }} />}
+    {(!byVehicle || vehicleId) && <DateRangeSelector optional={byVehicle} onApply={() => setPage(1)} />}
     {!!vehicleId && <VehicleSummary id={vehicleId} window={window} />}
     {ready && <section className="space-y-3" aria-label="Explorer results">
       <h2 className="font-semibold">{byVehicle ? 'Travel dates' : window.from === window.to ? 'Selected date' : 'Selected date range'}</h2>

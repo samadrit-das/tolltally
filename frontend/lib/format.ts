@@ -1,5 +1,6 @@
 import { format, parseISO } from 'date-fns';
 import type { CurrencyTotal } from '@/types';
+import { displayCosts } from './display-costs';
 
 const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
 const usdCompact = new Intl.NumberFormat('en-US', {
@@ -26,10 +27,17 @@ const utcTime = new Intl.DateTimeFormat('en-US', {
   hourCycle: 'h23',
 });
 
-export function formatCurrency(value: number | null, currency: string | null = 'USD', costs?: CurrencyTotal[]): string {
-  if (costs && costs.length > 1) return costs.map((row) => formatCurrency(row.cost, row.currency)).join(' · ');
+export function formatCurrency(
+  value: number | null,
+  currency: string | null = 'USD',
+  costs?: CurrencyTotal[],
+  options?: { compact?: boolean },
+): string {
+  if (costs?.length) {
+    return displayCosts(costs).map((row) => formatCurrency(row.cost, row.currency, undefined, options)).join(' · ');
+  }
   if (value === null) return '—';
-  if (currency === 'USD') return usd.format(value);
+  if (currency === 'USD') return (options?.compact && Math.abs(value) >= 1000 ? usdCompact : usd).format(value);
   if (!currency) return decimal.format(value);
   return /^[A-Z]{3}$/.test(currency) ? new Intl.NumberFormat('en-US', { style: 'currency', currency, currencyDisplay: 'code' }).format(value) : `${decimal.format(value)} ${currency}`;
 }

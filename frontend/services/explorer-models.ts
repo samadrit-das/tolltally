@@ -1,4 +1,5 @@
-import type { CurrencyTotal, DateFilters, Trip } from '@/types';
+import { displayCosts } from '@/lib/display-costs';
+import type { CurrencyTotal, DateFilters, PricingScenarios, Trip } from '@/types';
 
 export const VEHICLE_CLASSES = [
   { value: '2AxlesAuto', label: 'Passenger vehicle', axles: 2 },
@@ -27,6 +28,7 @@ export type VehiclePatch = Partial<Pick<VehicleConfig, 'name' | 'license_plate' 
 };
 
 export interface ExplorerMetrics {
+  pricing_scenarios?: PricingScenarios;
   trip_count: number;
   distance_km: number;
   toll_count: number;
@@ -57,4 +59,16 @@ export function knownTripCosts(trip: Trip): CurrencyTotal[] {
   if (trip.costs?.length && trip.costs.every((row) => row.currency && Number.isFinite(row.cost))) return trip.costs;
   if (trip.currency && trip.tollCost !== null && Number.isFinite(trip.tollCost)) return [{ currency: trip.currency, cost: trip.tollCost }];
   return [];
+}
+
+export function displayMetrics<T extends { metrics: ExplorerMetrics }>(row: T): T {
+  const { metrics } = row;
+  if (!metrics.totals_by_currency.some((price) => price.currency === 'CAD')) return row;
+  const totals = displayCosts(metrics.totals_by_currency);
+  // Count each priced trip once, even if it crossed the border.
+  const count = metrics.trip_count - metrics.unpriced_trips;
+  const averages = totals.length === 1 && count > 0
+    ? [{ currency: totals[0].currency, cost: totals[0].cost / count, trip_count: count }]
+    : metrics.average_costs;
+  return { ...row, metrics: { ...metrics, totals_by_currency: totals, average_costs: averages } };
 }

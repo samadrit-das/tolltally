@@ -14,6 +14,7 @@ import { getErrorMessage } from '@/lib/errors';
 import { formatCurrency, formatDateTime, formatDuration, formatInteger, formatKm, formatTime } from '@/lib/format';
 import { api, isHttpMode } from '@/services/api';
 import { knownTripCosts } from '@/services/explorer-models';
+import { TollPriceScenarios } from '@/components/shared/toll-price-scenarios';
 import { explorerApi } from '@/services/http-api';
 import type { GpsQuality, Trip, TripStatus } from '@/types';
 import { TripBookmarkButton } from './trip-bookmark-button';
@@ -137,13 +138,13 @@ export function TripDetailView({ tripId, embedded = false }: { tripId: string; e
           ) : null}
 
           <section aria-label="Trip metrics" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <KpiCard label="Toll cost" value={recordedCost(details)} icon={Receipt} tone="blue" wrapValue />
+            <KpiCard label="Selected toll charges" value={recordedCost(details)} icon={Receipt} tone="blue" wrapValue />
             <KpiCard label="Toll crossings" value={formatInteger(details.tollCount)} icon={Route} tone="mint" />
             <KpiCard label="GPS gaps" value={formatInteger(details.gpsQuality === 'unknown' ? null : details.gapCount)} hint={details.gapCount ? `Longest ${details.maxGapMinutes} min` : undefined} icon={Signal} tone="peach" />
             <KpiCard label="Invalid points" value={formatInteger(details.gpsQuality === 'unknown' ? null : details.invalidPoints + details.duplicatePoints)} hint={details.gpsQuality === 'unknown' ? undefined : `${details.duplicatePoints} duplicate`} icon={AlertTriangle} tone="pink" />
           </section>
 
-          {details.priceRange && <p className="text-sm text-muted-foreground">Comparable payment methods total {formatCurrency(details.priceRange.min, details.priceRange.currency)}–{formatCurrency(details.priceRange.max, details.priceRange.currency)}.</p>}
+          <TollPriceScenarios prices={details.pricingScenarios} />
 
           <SectionCard title="Route" description="Solid line: recorded GPS. Dashed red: gaps in signal. Orange markers: toll plazas.">
             {details.route.length ? <TripRouteMap route={details.route} gaps={details.gaps} tolls={details.tolls} /> : <EmptyState title="No route geometry available" />}

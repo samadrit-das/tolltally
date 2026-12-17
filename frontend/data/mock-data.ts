@@ -38,7 +38,7 @@ export interface TollFacility {
   hasExpressRate: boolean;
 }
 
-export type MockToll = TollTransaction & { timestamp: string; lat: number; lng: number };
+export type MockToll = TollTransaction & { calculatedToll: number; currency: string; timestamp: string; lat: number; lng: number };
 
 export interface TripRecord extends Trip {
   tollCost: number;

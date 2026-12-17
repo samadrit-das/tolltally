@@ -1,3 +1,5 @@
+import { displayAmount, displayCosts, displayCurrency, displayPrice } from '@/lib/display-costs';
+import { displayMetrics } from './explorer-models';
 import { HIGH_COST_TOLL_USD } from '@/lib/constants';
 import { bucketStartKey, enumerateBucketKeys, toDateKey } from '@/lib/dates';
 import { matchesSearch, groupBy, totalCosts, tollCosts, tripCosts, pageRows, sortRows } from './http-analytics';
@@ -111,7 +113,16 @@ async function allPages<T>(path: string, query: Record<string, QueryValue>): Pro
 const idPath = (id: string) => encodeURIComponent(id);
 const readSummary = (scope: Scope) => {
   const path = pathWithQuery('/summary', scopeQuery(scope));
-  return sharedRead(path, () => request<ApiSummary>(path));
+  return sharedRead(path, async () => {
+    const summary = await request<ApiSummary>(path);
+    const price = displayPrice(summary.total_toll_cost, summary.currency, summary.totals_by_currency);
+    const vehicles = groupBy(summary.cost_by_vehicle, (row) => row.vehicle_id);
+    return {
+      ...summary, total_toll_cost: price.cost, currency: price.currency, totals_by_currency: price.costs,
+      cost_by_vehicle: [...vehicles].flatMap(([vehicle_id, rows]) =>
+        displayCosts(rows).map((cost) => ({ ...cost, vehicle_id }))),
+    };
+  });
 };
 const readVehicles = (scope: Scope) => {
   const path = pathWithQuery('/vehicles', scopeQuery(scope));
@@ -132,16 +143,16 @@ export const explorerApi = {
   }),
   dates: (window: ExplorerWindow, page: number, id?: string) => request<ApiPage<ExplorerDate>>(
     pathWithQuery(`/toll-explorer/${id ? 'by-vehicle' : 'by-date'}`, { ...window, vehicle_id: id, page, limit: 15 }),
-  ),
+  ).then((page) => ({ ...page, items: page.items.map(displayMetrics) })),
   dateVehicles: (date: string, page: number) => request<ApiPage<ExplorerVehicle>>(
     pathWithQuery(`/toll-explorer/dates/${idPath(date)}/vehicles`, { page, limit: 15 }),
-  ),
+  ).then((page) => ({ ...page, items: page.items.map(displayMetrics) })),
   trips: (id: string, window: ExplorerWindow, page: number, sort = 'asc') => request<ApiPage<ApiTrip>>(
     pathWithQuery(`/vehicles/${idPath(id)}/trips`, { ...window, page, limit: 20, sort }),
   ).then((result) => mapPage(result, mapTrip)),
   overview: (id: string, window: ExplorerWindow = {}) => request<ExplorerOverview>(
     pathWithQuery(`/vehicles/${idPath(id)}/overview`, { ...window }),
-  ),
+  ).then(displayMetrics),
   recalculate: (id: string) => post<{ api_calls: number; cached: boolean }>(`/trips/${idPath(id)}/recalculate`, {}),
 };
 
@@ -176,14 +187,14 @@ async function trends(filters: TrendFilters) {
   const scope = { from: filters.from, to: filters.to, vehicleId: filters.vehicleId };
   const [summary, tripRows] = await Promise.all([readSummary(scope), readTrips(scope)]);
   const granularity = filters.granularity ?? 'day';
-  const trips = tripRows.map(mapTrip).filter((trip) => trip.startTime);
+  const trips = tripRows.map(mapTrip).filter((trip) => trip.startTime && trip.status !== 'processing_failed');
   const buckets = groupBy(trips, (trip) => bucketStartKey(toDateKey(trip.startTime), granularity));
   const dates = [...buckets.keys()].sort();
   const from = filters.from ?? dates[0];
   const to = filters.to ?? dates.at(-1);
   if (!from || !to) return [];
   const costs = groupBy(summary.daily_cost_trend, (row) => bucketStartKey(row.date, granularity));
-  const currencies = [...new Set(summary.daily_cost_trend.map((row) => row.currency))];
+  const currencies = [...new Set(summary.daily_cost_trend.map((row) => displayCurrency(row.currency)))];
   return enumerateBucketKeys(from, to, granularity).flatMap((bucket) => {
     const rows = buckets.get(bucket) ?? [];
     const bucketCosts = totalCosts(costs.get(bucket) ?? []).costs;
@@ -197,7 +208,7 @@ async function trends(filters: TrendFilters) {
 
 async function expensiveRoads(scope: Scope) {
   const tolls = (await readTolls(scope)).map(mapToll);
-  return [...groupBy(tolls, (toll) => toll.currency)].flatMap(([currency, rows]) => {
+  return [...groupBy(tolls, (toll) => toll.currency ?? undefined)].flatMap(([currency, rows]) => {
     const spend = tollCosts(rows).total ?? 0;
     return [...groupBy(rows, (row) => row.road)].map(([road, crossings]) => {
       const cost = tollCosts(crossings).total ?? 0;
@@ -225,8 +236,11 @@ export const httpApi: TollTallyAPI = {
       activeVehicles: active.every((vehicle) => vehicle.active !== undefined) ? active.filter((vehicle) => vehicle.active).length : null,
       totalTrips: summary.total_trips, totalTolls: summary.total_tolls, totalTollExpense: summary.total_toll_cost,
       currency: summary.currency, costs: summary.totals_by_currency,
-      highCostTolls: tolls.filter((toll) => toll.currency === 'USD' && toll.charge >= HIGH_COST_TOLL_USD).length,
-      averageTollPerTrip: summary.total_trips && summary.total_toll_cost !== null ? summary.total_toll_cost / summary.total_trips : summary.total_toll_cost,
+      incompletePricingTrips: summary.incomplete_pricing_trips,
+      pricingScenarios: summary.pricing_scenarios,
+      highCostTolls: tolls.filter((toll) => toll.charge != null && toll.currency && displayCurrency(toll.currency) === 'USD' &&
+        displayAmount(toll.charge, toll.currency) >= HIGH_COST_TOLL_USD).length,
+      averageTollPerTrip: summary.priced_trip_count && summary.total_toll_cost !== null ? summary.total_toll_cost / summary.priced_trip_count : null,
       flaggedTrips: trips.filter((trip) => trip.status === 'failed').length,
     };
   },
@@ -239,7 +253,7 @@ export const httpApi: TollTallyAPI = {
   async getExpenseDistribution(scope) {
     const [vehicles, tolls] = await Promise.all([readVehicles(scope), readTolls(scope)]);
     const axlesByVehicle = new Map(vehicles.map((vehicle) => [vehicle.vehicle_id, vehicle.axle_count]));
-    return [...groupBy(tolls, (toll) => toll.currency)].flatMap(([currency, rows]) =>
+    return [...groupBy(tolls, (toll) => toll.currency ? displayCurrency(toll.currency) : undefined)].flatMap(([currency, rows]) =>
       [...groupBy(rows, (row) => axlesByVehicle.get(row.vehicle_id) ?? null)].map(([axles, group]) => ({
         axles, currency, label: axles === null ? 'Unknown axles' : `${axles} axles`,
         tollCount: group.length, tollExpense: tollCosts(group.map(mapToll)).total ?? 0,
@@ -293,12 +307,12 @@ export const httpApi: TollTallyAPI = {
   async getVehicle(id, filters = {}) {
     const scope = { ...filters, vehicleId: id };
     const tripPath = `/vehicles/${idPath(id)}/trips`;
-    const [vehicle, rows, trend, topRoads] = await Promise.all([
+    const [vehicle, rows, trend, topRoads, summary] = await Promise.all([
       request<ApiVehicle>(pathWithQuery(`/vehicles/${idPath(id)}`, scopeQuery(filters))),
-      allPages<ApiTrip>(tripPath, scopeQuery(filters)), trends(scope), expensiveRoads(scope),
+      allPages<ApiTrip>(tripPath, scopeQuery(filters)), trends(scope), expensiveRoads(scope), readSummary(scope),
     ]);
     const trips = rows.map(mapTrip);
-    return { ...mapVehicle(vehicle, trips), recentTrips: trips.slice(0, 5), trend, topRoads, gpsHealth: mapGpsHealth(vehicle, trips) };
+    return { ...mapVehicle(vehicle, trips), pricingScenarios: summary.pricing_scenarios, recentTrips: trips.slice(0, 5), trend, topRoads, gpsHealth: mapGpsHealth(vehicle, trips) };
   },
   createVehicle: unsupported, updateVehicle: unsupported, setVehicleStatus: unsupported, deleteVehicle: unsupported,
 
@@ -349,10 +363,11 @@ export const httpApi: TollTallyAPI = {
   async getTollSummary(filters = {}) {
     const tolls = (await readTolls(filters)).map(mapToll).filter((row) => matchesToll(row, filters));
     const { total, currency, costs } = tollCosts(tolls);
+    const priced = tolls.flatMap((row) => row.calculatedToll === null ? [] : [row.calculatedToll]);
     return {
       totalTolls: tolls.length, totalTollExpense: total, currency, costs,
-      averageToll: total === null ? null : tolls.length ? total / tolls.length : 0,
-      highestToll: total === null ? null : tolls.reduce((highest, row) => Math.max(highest, row.calculatedToll), 0),
+      averageToll: total === null ? null : priced.length ? total / priced.length : 0,
+      highestToll: total === null ? null : priced.reduce((highest, amount) => Math.max(highest, amount), 0),
       gpsTolls: tolls.filter((row) => row.detection === 'GPS').length,
       uncertainTolls: tolls.filter((row) => row.status === 'uncertain').length,
       barrierTolls: tolls.filter((row) => row.tollType === 'barrier').length,

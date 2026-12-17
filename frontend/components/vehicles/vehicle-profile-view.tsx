@@ -5,21 +5,23 @@ import Link from 'next/link';
 import { useState } from 'react';
 import useSWR from 'swr';
 import { DateRangeSelector } from '@/components/explorer/date-range-selector';
-import { ExplorerTree, formatKnownTotals } from '@/components/explorer/explorer-tree';
+import { ExplorerTree } from '@/components/explorer/explorer-tree';
+import { DISPLAY_SCENARIOS, scenarioValue } from '@/components/shared/toll-price-scenarios';
 import { DataState } from '@/components/shared/data-state';
 import { EmptyState, KpiCard, PageHeader, SectionCard, StatusBadge } from '@/components/shared/ui-kit';
 import { TripDetailPanel } from '@/components/trips/trip-detail-panel';
 import { Button, buttonVariants } from '@/components/ui/button';
-import { formatCurrency, formatDateTime, formatInteger, formatKm } from '@/lib/format';
+import { useDateRange } from '@/hooks/use-date-range';
+import { formatDateTime, formatInteger, formatKm } from '@/lib/format';
 import { isHttpMode } from '@/services/api';
-import { vehicleName, type ExplorerWindow } from '@/services/explorer-models';
+import { vehicleName } from '@/services/explorer-models';
 import { explorerApi } from '@/services/http-api';
 import { VehicleDailyCharts, VehicleTripCostChart } from './vehicle-charts';
 import { VehicleEditDrawer } from './vehicle-edit-drawer';
 import { VehicleVisual } from './vehicle-visual';
 
 export function VehicleProfileView({ vehicleId }: { vehicleId: string }) {
-  const [window, setWindow] = useState<ExplorerWindow>({});
+  const { filters: window } = useDateRange();
   const [page, setPage] = useState(1);
   const [editing, setEditing] = useState(false);
   const [tripId, setTripId] = useState<string | null>(null);
@@ -51,14 +53,16 @@ export function VehicleProfileView({ vehicleId }: { vehicleId: string }) {
           </div>
           <VehicleVisual vehicle={vehicle} />
         </section>
-        <DateRangeSelector optional onApply={(value) => { setWindow(value); setPage(1); }} />
+        <DateRangeSelector optional onApply={() => setPage(1)} />
         <DataState data={overview.data} error={overview.error} onRetry={() => void overview.mutate()} loadingLabel="Loading vehicle metrics">
           {({ metrics, active_dates }) => <section aria-label="Vehicle performance" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
             <KpiCard label="Total trips" value={formatInteger(metrics.trip_count)} icon={Route} />
             <KpiCard label="Distance traveled" value={formatKm(metrics.distance_km)} icon={Navigation} tone="mint" />
             <KpiCard label="Recorded toll transactions" value={formatInteger(metrics.toll_count)} icon={Receipt} tone="lavender" />
-            <KpiCard label="Known toll cost" value={formatKnownTotals(metrics)} hint={metrics.unpriced_trips ? `${metrics.unpriced_trips} unpriced trips` : undefined} icon={CircleDollarSign} tone="mint" wrapValue />
-            <KpiCard label="Average toll cost per trip" value={metrics.average_costs.map((row) => formatCurrency(row.cost, row.currency)).join(' · ') || (!metrics.totals_by_currency.length && metrics.currency_neutral_zero_trips ? '0.00' : '—')} hint="Completed trips with comparable prices" icon={Receipt} tone="peach" wrapValue />
+            {DISPLAY_SCENARIOS.map(([field, label]) => {
+              const price = metrics.pricing_scenarios?.[field];
+              return <KpiCard key={field} label={label} value={scenarioValue(price)} hint={price?.unknown_trips ? `${price.unknown_trips} trips with no reported price` : undefined} icon={CircleDollarSign} tone="mint" wrapValue />;
+            })}
             <KpiCard label="Active travel dates" value={formatInteger(active_dates)} icon={CalendarDays} tone="blue" />
           </section>}
         </DataState>

@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { DataState } from '@/components/shared/data-state';
 import { EmptyState, SectionCard, StatusBadge, type Tone } from '@/components/shared/ui-kit';
+import { TollPriceScenarios } from '@/components/shared/toll-price-scenarios';
 import { TollTrendChart } from '@/components/charts/toll-trend-chart';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { useVehicle } from '@/hooks/use-tolltally';
@@ -41,12 +42,13 @@ export function VehicleDetailSheet({ vehicleId, onOpenChange }: VehicleDetailShe
                 <dl className="grid grid-cols-2 gap-4 text-sm">
                   <Stat label="Trips" value={formatInteger(details.totalTrips)} />
                   <Stat label="Distance" value={formatKm(details.totalDistanceKm)} />
-                  <Stat label="Toll expense" value={formatCurrency(details.tollExpense, details.currency, details.costs)} />
+                  <Stat label="Selected toll charges" value={formatCurrency(details.tollExpense, details.currency, details.costs)} />
                   <Stat label="Cost per km" value={formatCostPerKm(details.costPerKm, details.currency)} />
                   <Stat label="Crossings" value={formatInteger(details.tollCount)} />
                   <Stat label="Last trip" value={details.lastTripAt ? formatDateTime(details.lastTripAt) : '—'} />
                   <Stat label="Last GPS fix" value={formatDateTime(details.gpsHealth.lastAvailableAt)} />
                 </dl>
+                <TollPriceScenarios prices={details.pricingScenarios} />
 
                 <SectionCard title="Toll spend trend">
                   <TollTrendChart points={details.trend} />

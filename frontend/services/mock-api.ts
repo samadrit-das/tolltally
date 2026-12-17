@@ -613,10 +613,12 @@ export const mockApi: TollTallyAPI = {
     const s = snapshot();
     const trips = scopedTrips(s, filters);
     const tolls = scopedTolls(s, filters);
+    const vehicleIds = new Set(trips.map((trip) => trip.vehicleId));
+    const vehicles = filters.from || filters.to ? s.vehicles.filter((vehicle) => vehicleIds.has(vehicle.id)) : s.vehicles;
     const totalTollExpense = sumMoney(tolls.map((toll) => toll.calculatedToll));
     return {
-      totalVehicles: s.vehicles.length,
-      activeVehicles: s.vehicles.filter((vehicle) => vehicle.active).length,
+      totalVehicles: vehicles.length,
+      activeVehicles: vehicles.filter((vehicle) => vehicle.active).length,
       totalTrips: trips.length,
       totalTolls: tolls.length,
       totalTollExpense,

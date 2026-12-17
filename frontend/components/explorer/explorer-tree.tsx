@@ -6,28 +6,20 @@ import { useId, useState, type ReactNode } from 'react';
 import useSWR from 'swr';
 import { DataState } from '@/components/shared/data-state';
 import { EmptyState, Pagination, StatusBadge } from '@/components/shared/ui-kit';
+import { TollPriceScenarios } from '@/components/shared/toll-price-scenarios';
 import { formatCurrency, formatDateKey, formatDuration, formatInteger, formatKm, formatTime } from '@/lib/format';
 import { knownTripCosts, vehicleName, type ExplorerDate, type ExplorerMetrics, type ExplorerWindow } from '@/services/explorer-models';
 import { explorerApi } from '@/services/http-api';
 import type { ApiPage } from '@/services/http-models';
 import type { Trip } from '@/types';
 
-export function formatKnownTotals(metrics: ExplorerMetrics) {
-  if (metrics.totals_by_currency.length) {
-    return metrics.totals_by_currency.map((row) => formatCurrency(row.cost, row.currency)).join(' · ');
-  }
-  return metrics.currency_neutral_zero_trips ? '0.00' : '—';
-}
-
 export function ExplorerTotals({ metrics, showVehicles = false }: { metrics: ExplorerMetrics; showVehicles?: boolean }) {
-  const total = formatKnownTotals(metrics);
   return (
     <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground">
       {showVehicles && <span>{formatInteger(metrics.vehicle_count)} vehicles</span>}
       <span>{formatInteger(metrics.trip_count)} trips</span><span>{formatKm(metrics.distance_km)}</span>
       <span>{formatInteger(metrics.toll_count)} recorded tolls</span>
-      <strong className="font-medium text-foreground">{total === '—' ? 'Cost unavailable' : `${total}${metrics.unpriced_trips ? ' known' : ''}`}</strong>
-      {metrics.unpriced_trips > 0 && <StatusBadge tone="yellow">{metrics.unpriced_trips} unpriced</StatusBadge>}
+      <TollPriceScenarios prices={metrics.pricing_scenarios} />
     </span>
   );
 }
@@ -82,8 +74,7 @@ function TripRow({ trip, number, onTrip }: { trip: Trip; number: number; onTrip:
           </div>
         </div>
         <div className="space-y-1 pl-7 text-sm font-medium tabular-nums sm:pl-0 sm:text-right">
-          <p>{tripCostLabel(trip)}</p>
-          {trip.priceRange && <p className="text-xs font-normal text-muted-foreground">Min–max {formatCurrency(trip.priceRange.min, trip.priceRange.currency)}–{formatCurrency(trip.priceRange.max, trip.priceRange.currency)}</p>}
+          <TollPriceScenarios prices={trip.pricingScenarios} />
         </div>
       </Link>
     </li>

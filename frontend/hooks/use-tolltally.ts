@@ -14,7 +14,7 @@ import type {
 type WithoutDates<T> = Omit<T, 'from' | 'to'>;
 
 function useApiData<T>(key: unknown[] | null, fetcher: () => Promise<T>) {
-  return useSWR<T>(key, fetcher, { keepPreviousData: true });
+  return useSWR<T>(key, fetcher);
 }
 
 /** Revalidates every cached query after a write, so all pages reflect the same records. */

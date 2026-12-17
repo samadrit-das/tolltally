@@ -4,7 +4,7 @@ import { Truck } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { DataState } from '@/components/shared/data-state';
 import { SELECT_CLASS } from '@/components/shared/form-styles';
-import { EmptyState, KpiCard, PageHeader, SearchField, StatusBadge } from '@/components/shared/ui-kit';
+import { EmptyState, KpiCard, LoadingBlock, PageHeader, SearchField, StatusBadge } from '@/components/shared/ui-kit';
 import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useVehicles } from '@/hooks/use-tolltally';
@@ -42,12 +42,14 @@ export function UnitsView() {
         description="Per-vehicle utilization and toll expense for the selected period. Open a unit for its trend, roads, and GPS health."
       />
 
-      <section aria-label="Units in view" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <KpiCard label="Units" value={formatInteger(totals.count)} icon={Truck} tone="blue" />
-        <KpiCard label="Trips" value={formatInteger(totals.trips)} icon={Truck} tone="mint" />
-        <KpiCard label="Distance" value={formatKm(totals.distanceKm)} icon={Truck} tone="lavender" />
-        <KpiCard label="Toll expense" value={formatCurrency(totals.spend.total, totals.spend.currency, totals.spend.costs)} icon={Truck} tone="peach" />
-      </section>
+      {vehicles.data ? (
+        <section aria-label="Units in view" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          <KpiCard label="Units" value={formatInteger(totals.count)} icon={Truck} tone="blue" />
+          <KpiCard label="Trips" value={formatInteger(totals.trips)} icon={Truck} tone="mint" />
+          <KpiCard label="Distance" value={formatKm(totals.distanceKm)} icon={Truck} tone="lavender" />
+          <KpiCard label="Toll expense" value={formatCurrency(totals.spend.total, totals.spend.currency, totals.spend.costs)} icon={Truck} tone="peach" />
+        </section>
+      ) : vehicles.isLoading ? <LoadingBlock rows={2} label="Loading unit totals" /> : null}
 
       <div className="flex flex-wrap items-center gap-3">
         <SearchField label="Search units" placeholder="Search by name, plate, or VIN" value={search} onChange={setSearch} />

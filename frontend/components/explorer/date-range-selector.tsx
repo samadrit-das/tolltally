@@ -4,13 +4,23 @@ import { useId, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { useDateRange } from '@/hooks/use-date-range';
 import type { ExplorerWindow } from '@/services/explorer-models';
 
-export function DateRangeSelector({ onApply, optional = false }: { onApply: (window: ExplorerWindow) => void; optional?: boolean }) {
+export function DateRangeSelector({ onApply, optional = false }: { onApply: () => void; optional?: boolean }) {
+  const { filters, setPreset, setCustomRange } = useDateRange();
+  return <DateRangeForm key={`${filters.from ?? ''}:${filters.to ?? ''}`} value={filters} optional={optional} onApply={({ from, to }) => {
+    if (from && to) setCustomRange(from, to);
+    else setPreset('all');
+    onApply();
+  }} />;
+}
+
+function DateRangeForm({ value, onApply, optional }: { value: ExplorerWindow; onApply: (window: ExplorerWindow) => void; optional: boolean }) {
   const id = useId();
-  const [range, setRange] = useState(false);
-  const [from, setFrom] = useState('');
-  const [to, setTo] = useState('');
+  const [range, setRange] = useState(Boolean(value.from && value.to && value.from !== value.to));
+  const [from, setFrom] = useState(value.from ?? '');
+  const [to, setTo] = useState(value.to ?? '');
   const [error, setError] = useState<string>();
   const showRange = optional || range;
 

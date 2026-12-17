@@ -1,4 +1,5 @@
-﻿import { sumMoney } from '@/lib/money';
+﻿import { displayCosts } from '@/lib/display-costs';
+import { roundMoney } from '@/lib/money';
 import type { CurrencyTotal, PageParams, SortDirection, Trip } from '@/types';
 
 export function groupBy<T, K>(rows: T[], keyOf: (row: T) => K): Map<K, T[]> {
@@ -13,17 +14,14 @@ export function groupBy<T, K>(rows: T[], keyOf: (row: T) => K): Map<K, T[]> {
 }
 
 export function totalCosts(rows: CurrencyTotal[]) {
-  const costs = [...groupBy(rows, (row) => row.currency)].map(([currency, group]) => ({
-    currency, cost: sumMoney(group.map((row) => row.cost)),
-  }));
+  const costs = displayCosts(rows).map((row) => ({ ...row, cost: roundMoney(row.cost) }));
   return { costs, total: costs.length > 1 ? null : costs[0]?.cost ?? 0, currency: costs.length === 1 ? costs[0].currency : null };
 }
 
-export function tollCosts(rows: Array<{ currency: string; calculatedToll: number }>) {
-  return totalCosts(rows.map((row) => ({
-    currency: row.currency,
-    cost: row.calculatedToll,
-  })));
+export function tollCosts(rows: Array<{ currency: string | null; calculatedToll: number | null }>) {
+  const priced = rows.flatMap((row) => row.currency && row.calculatedToll !== null ? [{ currency: row.currency, cost: row.calculatedToll }] : []);
+  const result = totalCosts(priced);
+  return { ...result, total: rows.length && !priced.length ? null : result.total };
 }
 
 export function tripCosts(trip: Trip): CurrencyTotal[] {
