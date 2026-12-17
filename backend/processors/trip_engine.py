@@ -26,11 +26,16 @@ DEFAULT_API_URL = (
     "3001/gps-tracks-csv-upload-intermediate"
 )
 
-# default minutes, lower minutes, upper minutes, cruise speed km/h, TollGuru type
+# Default minutes, lower minutes, upper minutes, cruise speed km/h, fallback provider type.
 CLASSES = {
     "car": (10.0, 5.0, 20.0, 55.0, "2AxlesAuto"),
     "truck2": (20.0, 10.0, 45.0, 65.0, "2AxlesTruck"),
     "truck3plus": (60.0, 40.0, 120.0, 60.0, "3AxlesTruck"),
+}
+
+PROVIDER_SUFFIX = {
+    "truck": "Truck", "auto": "Auto", "bus": "Bus", "motorcycle": "Motorcycle",
+    "dualtire": "DualTire", "rv": "Rv", "ev": "EV",
 }
 
 
@@ -51,6 +56,7 @@ class Stop:
     split_index: int
     gap_km: float = 0.0
     note: str = ""
+    confidence: str = "observed_stationary_cluster"
 
 
 def utc(value: Any) -> datetime:
@@ -94,9 +100,11 @@ def vehicle_class(config: dict) -> tuple[str, tuple]:
     compact = re.sub(r"[^a-z0-9]+", "", raw)
     axles_value = field(config, "axles", "axle_count", "number_of_axles")
     try:
-        axles = int(float(axles_value)) if axles_value is not None else None
-    except (ValueError, TypeError):
+        count = float(axles_value) if axles_value is not None else 0.0
+        axles = int(count) if count.is_integer() else None
+    except (ValueError, TypeError, OverflowError):
         axles = None
+    explicit = re.fullmatch(r"([2-9])axles?(truck|auto|bus|motorcycle|dualtire|rv|ev)", compact)
     if any(x in compact for x in ("car", "cab", "sedan", "suv", "auto", "taxi", "pickup")):
         key = "car"
     elif axles is not None and axles >= 3:
@@ -108,7 +116,13 @@ def vehicle_class(config: dict) -> tuple[str, tuple]:
     else:
         # Unknown types must not silently receive car thresholds.
         raise ValueError(f"Unknown vehicle configuration: {config}. Supply type/axles in vehicles.csv")
-    return key, CLASSES[key]
+    default, lower, upper, cruise, provider = CLASSES[key]
+    if explicit:
+        axle_count, kind = explicit.groups()
+        provider = f"{axle_count}Axles{PROVIDER_SUFFIX[kind]}"
+    elif provider.endswith("Truck") and axles is not None and 2 <= axles <= 9:
+        provider = f"{axles}AxlesTruck"
+    return key, (default, lower, upper, cruise, provider)
 
 
 def clean_points(raw: list[dict], vehicle_id: str, max_kmh: float = 160.0) -> tuple[list[Point], dict]:
@@ -189,20 +203,27 @@ def detect_stops(points: list[Point], cruise_kmh: float, stop_radius_m: float = 
     for idx in range(n-1):
         a, b = points[idx], points[idx+1]
         seconds = (b.timestamp - a.timestamp).total_seconds()
+        dist = km(a, b)
+        implied_speed = dist / (seconds / 3600)
+        confidence = ("discontinuous_gps_trace" if dist >= 5 and implied_speed > 160 else
+                      "likely_stop" if dist * 1000 <= stop_radius_m else "ambiguous_gps_silence")
+        if confidence == "discontinuous_gps_trace":
+            stops.append(Stop("discontinuity", a.timestamp, b.timestamp, 0, idx + 1, dist,
+                              "Straight-line speed exceeds 160 km/h", confidence))
         if seconds < silence_seconds:
             continue
-        dist = km(a, b)
         # conservative estimate of minimum stopped time (not a measured stop)
         estimated_stop_min = max(0.0, seconds / 60 - (dist / cruise_kmh) * 60)
         warnings.append({"type": "gps_gap", "start": iso(a.timestamp),
                          "end": iso(b.timestamp), "gap_minutes": round(seconds/60, 2),
                          "distance_km": round(dist, 3),
+                         "confidence": confidence,
                          "estimated_stop_minutes": round(estimated_stop_min, 2),
                          "note": "Estimate assumes class cruise speed; distance is straight-line."})
         if estimated_stop_min >= 1:
             stops.append(Stop("silent_gap", a.timestamp, b.timestamp,
                               estimated_stop_min, idx+1, dist,
-                              "Estimated parked time; may also be slow driving or a detour"))
+                              "Estimated parked time; may also be slow driving or a detour", confidence))
     return stops, warnings
 
 
@@ -258,24 +279,26 @@ def load_protected(path: str | None) -> dict[str, list[tuple[datetime, datetime]
 
 def split_vehicle(points: list[Point], vehicle_id: str, config: dict,
                   protected: list[tuple[datetime, datetime]],
-                  min_trip_km: float = 1.0, min_trip_points: int = 3) -> dict:
+                  min_trip_km: float = 1.0, min_trip_points: int = 3,
+                  recover_verified_ticket_segments: bool = False) -> dict:
     cls, (default, low, high, cruise, tollguru_type) = vehicle_class(config)
     stops, warnings = detect_stops(points, cruise)
-    threshold, threshold_source = otsu_threshold([s.minutes for s in stops], default, low, high)
+    threshold, threshold_source = otsu_threshold([s.minutes for s in stops if s.kind != "discontinuity"], default, low, high)
 
     # One boundary per index. Prevent stops splitting inside a ticket road where
     # a known entry/exit protected interval is supplied.
     boundaries: dict[int, Stop] = {}
     protected_skips = 0
     for stop in stops:
-        if stop.minutes < threshold or not (0 < stop.split_index < len(points)):
+        discontinuity = stop.kind == "discontinuity"
+        if (not discontinuity and stop.minutes < threshold) or not (0 < stop.split_index < len(points)):
             continue
         boundary_time = points[stop.split_index].timestamp
-        if any(start <= boundary_time <= end for start, end in protected):
+        if not discontinuity and any(start <= boundary_time <= end for start, end in protected):
             protected_skips += 1
             continue
         previous = boundaries.get(stop.split_index)
-        if previous is None or stop.minutes > previous.minutes:
+        if previous is None or discontinuity or (previous.kind != "discontinuity" and stop.minutes > previous.minutes):
             boundaries[stop.split_index] = stop
 
     # A silent gap and a stationary cluster can describe the same single stop.
@@ -286,7 +309,7 @@ def split_vehicle(points: list[Point], vehicle_id: str, config: dict,
             prev_idx = next(reversed(merged))
             nearby = (idx - prev_idx <= 3 and
                       (points[idx].timestamp - points[prev_idx].timestamp).total_seconds() <= 120)
-            if nearby:
+            if nearby and boundaries[idx].kind != "discontinuity":
                 # Keep the earliest boundary, normally the silent-gap boundary.
                 continue
         merged[idx] = boundaries[idx]
@@ -306,6 +329,11 @@ def split_vehicle(points: list[Point], vehicle_id: str, config: dict,
             reason = "too_few_points"
         elif distance < min_trip_km:
             reason = "under_minimum_movement"
+        verified_tickets = [
+            {"start": iso(start), "end": iso(end)} for start, end in protected
+            if section[0].timestamp <= start < end <= section[-1].timestamp
+        ]
+        recovered = bool(reason and recover_verified_ticket_segments and verified_tickets and len(section) >= 2 and distance >= 0.1)
         # Robust idempotent ID: same vehicle & start time -> same ID on rerun.
         # Hash suffix avoids collisions if vehicle IDs contain punctuation.
         first = section[0].timestamp
@@ -318,10 +346,19 @@ def split_vehicle(points: list[Point], vehicle_id: str, config: dict,
                 "gps_points": len(section), "distance_km": round(distance, 3),
                 "boundary_before": asdict(boundaries[start_idx]) if start_idx in boundaries else None,
                 "points": section}
-        if reason:
+        if reason and not recovered:
             info["reason"] = reason
+            info["context"] = {
+                "previous_observation": iso(points[start_idx - 1].timestamp) if start_idx else None,
+                "next_observation": iso(points[end_idx].timestamp) if end_idx < len(points) else None,
+                "boundary_after": asdict(boundaries[end_idx]) if end_idx in boundaries else None,
+                "verified_ticket_intervals": verified_tickets,
+            }
             discarded.append(info)
         else:
+            if recovered:
+                info["recovered_from"] = reason
+                info["verified_ticket_intervals"] = verified_tickets
             trips.append(info)
 
     return {"vehicle_id": vehicle_id, "class": cls, "tollguru_type": tollguru_type,

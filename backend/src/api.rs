@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 pub type Error = (StatusCode, String);
 pub static PROCESSING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub const PROCESSING_WORKERS: usize = 5;
 
 pub fn log(event: &str, details: Value) {
     let timestamp = Utc::now().to_rfc3339();

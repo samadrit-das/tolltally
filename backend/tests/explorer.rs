@@ -4,11 +4,17 @@ use mongodb::{
     Client, Database,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{atomic::{AtomicUsize, Ordering}, Arc},
+    time::Duration,
+};
 
 const ID: &str = "00905418743926523";
 const GPS: &str =
     "latitude,longitude,timestamp\n40,-74,2026-12-01T00:00:00Z\n40.1,-74.1,2026-12-01T00:30:00Z\n";
+const SLOW_GPS: &str =
+    "latitude,longitude,timestamp\n42,-74,2026-12-01T00:00:00Z\n42.1,-74.1,2026-12-01T00:30:00Z\n";
 
 async fn seed(db: &Database) {
     tolltally::db_init::init_db(db).await.unwrap();
@@ -51,6 +57,174 @@ async fn serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
         base,
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
     )
+}
+
+async fn cross_midnight_detection(db: &Database, base: &str) {
+    let vehicle = "cross-midnight-fixture";
+    db.collection::<Document>("vehicles")
+        .insert_one(doc! {"vehicle_id": vehicle, "vehicle_type": "5AxlesTruck", "axle_count": 5})
+        .await.unwrap();
+    let start = DateTime::parse_rfc3339_str("2026-12-01T22:00:00Z").unwrap();
+    let points = (0..=180).map(|i| {
+        let time = DateTime::from_millis(start.timestamp_millis() + i * 120_000);
+        doc! {"vehicle_id": vehicle, "timestamp": time, "timestamp_utc": time,
+            "latitude": 40.0 + i as f64 * 0.003, "longitude": -74.0}
+    });
+    db.collection::<Document>("gps_points").insert_many(points).await.unwrap();
+    let client = reqwest::Client::new();
+    let mut id = None;
+    for request in [json!({"vehicles":vehicle,"date":"2026-12-01"}),
+        json!({"vehicles":vehicle,"date":"2026-12-02"}),
+        json!({"vehicles":vehicle,"from":"2026-12-01","to":"2026-12-02"})] {
+        let result = body(client.post(format!("{base}/api/trips/detect")).json(&request)).await;
+        assert_eq!(result["total_trips_saved"], 1, "{result}");
+        let found = result["vehicles"][0]["trip_ids"][0].as_str().unwrap();
+        assert_eq!(id.get_or_insert_with(|| found.to_owned()), found);
+    }
+    let id = id.unwrap();
+    let cache_only = format!("{base}/api/trips/{id}/recalculate?cache_only=true");
+    assert_eq!(client.post(&cache_only).send().await.unwrap().status(), 409);
+    let result = body(client.post(format!("{base}/api/tolls/process"))
+        .json(&json!({"vehicles":vehicle,"max_calls":1}))).await;
+    assert_eq!(result["results"][0]["toll_count"], 1);
+    let tolls = db.collection::<Document>("tolls");
+    assert_eq!(tolls.count_documents(doc! {"trip_id":&id}).await.unwrap(), 1);
+    tolls.delete_one(doc! {"trip_id":&id}).await.unwrap();
+    let repair = body(client.post(cache_only)).await;
+    assert_eq!(repair["api_calls"], 0);
+    assert_eq!(repair["cached"], true);
+    assert_eq!(tolls.count_documents(doc! {"trip_id":&id}).await.unwrap(), 1);
+    let trip = body(client.get(format!("{base}/api/trips/{id}"))).await;
+    assert_eq!(trip["date"], "2026-12-01");
+    assert_eq!(trip["start_time"], "2026-12-01T22:00:00.000Z");
+    assert_eq!(trip["end_time"], "2026-12-02T04:00:00.000Z");
+    assert_eq!(trip["priced_vehicle_type"], "5AxlesTruck");
+    assert_eq!(db.collection::<Document>("trips").count_documents(doc! {"vehicle_id": vehicle}).await.unwrap(), 1);
+}
+
+async fn separate_price_scenarios(db: &Database, base: &str) {
+    let vehicle = "price-bases-fixture";
+    db.collection::<Document>("vehicles").insert_one(doc! {"vehicle_id": vehicle, "vehicle_type":"5AxlesTruck"}).await.unwrap();
+    let mut charges = Vec::new();
+    for (id, status, count) in [("authoritative", "completed", 1), ("historical", "completed", 1),
+        ("free", "completed", 0), ("failed", "failed", 1), ("retired", "superseded", 1)] {
+        let mut trip = doc! {"trip_id":format!("bases-{id}"),"vehicle_id":vehicle,"date":"2026-12-01",
+            "status":status,"toll_count":count,"currency":"USD"};
+        match id {
+            "authoritative" => trip.extend(doc! {"minimum_toll_cost":7.0,"maximum_toll_cost":15.0,"express_lane_toll":2.0,
+                "minimum_with_express":9.0,"maximum_with_express":17.0,"pricing_source":"provider_route"}),
+            "historical" => trip.extend(doc! {"comparable_minimum_toll":3.0,"toll_price_range":{"min":2.0,"max":900.0,"currency":"USD"}}),
+            "failed" | "retired" => trip.extend(doc! {"minimum_toll_cost":100.0,"maximum_toll_cost":200.0}),
+            _ => {}
+        }
+        charges.push(trip);
+    }
+    db.collection::<Document>("trips").insert_many(charges).await.unwrap();
+    let client = reqwest::Client::new();
+    let get = |path: &str| client.get(format!("{base}{path}"));
+    let summary = body(get(&format!("/api/summary?vehicle={vehicle}"))).await;
+    let expected = &summary["pricing_scenarios"];
+    assert_eq!(expected["minimum_toll_cost"]["totals_by_currency"][0]["cost"], 10.0);
+    assert_eq!(expected["maximum_toll_cost"]["totals_by_currency"][0]["cost"], 15.0);
+    assert_eq!(expected["maximum_toll_cost"]["unknown_trips"], 1);
+    assert_eq!(expected["maximum_with_express"]["totals_by_currency"][0]["cost"], 17.0);
+    let details = body(get(&format!("/api/vehicles/{vehicle}/overview"))).await;
+    assert_eq!(details["metrics"]["pricing_scenarios"], *expected);
+    let historic = body(get("/api/trips/bases-historical")).await;
+    assert_eq!(historic["minimum_toll_cost"], 3.0);
+    assert!(historic["maximum_toll_cost"].is_null());
+    assert!(historic["toll_price_range"].is_null());
+    let csv = get(&format!("/api/exports/trips?vehicle={vehicle}")).send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+    assert!(csv.starts_with("trip_id,") && csv.lines().next().unwrap().contains("minimum_toll_cost,maximum_toll_cost"));
+}
+
+#[derive(Default)]
+struct MockConcurrency {
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    calls: AtomicUsize,
+    release_slow: tokio::sync::Notify,
+}
+
+async fn parallel_pricing(db: &Database, base: &str, upstream: &MockConcurrency) {
+    let vehicle = "parallel-fixture";
+    db.collection::<Document>("vehicles")
+        .insert_one(doc! {"vehicle_id": vehicle, "vehicle_type": "5AxlesTruck"})
+        .await.unwrap();
+    let trips = db.collection::<Document>("trips");
+    trips.insert_many((0..9).map(|index| doc! {"trip_id": format!("parallel-{index}"), "vehicle_id": vehicle,
+        "status": "detected", "tollguru_type": "5AxlesTruck", "date": "2026-12-01",
+        "gps_csv": if index == 0 { SLOW_GPS } else { GPS }}))
+        .await.unwrap();
+    upstream.calls.store(0, Ordering::SeqCst);
+    upstream.peak.store(0, Ordering::SeqCst);
+    let client = reqwest::Client::new();
+    let price = |max_calls| client.post(format!("{base}/api/tolls/process"))
+        .json(&json!({"vehicles": vehicle, "max_calls": max_calls}));
+    let running = tokio::spawn(body(price(7)));
+    let advanced = tokio::time::timeout(Duration::from_secs(5), async {
+        while upstream.calls.load(Ordering::SeqCst) < 6 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await;
+    upstream.release_slow.notify_one();
+    let first = running.await.unwrap();
+    assert!(advanced.is_ok(), "the sixth request waited for the slow first request");
+    assert_eq!(first["api_calls"], 7);
+    let results = first["results"].as_array().unwrap();
+    assert_eq!(results.iter().filter(|row| row["status"] == "completed").count(), 7);
+    assert_eq!(results.iter().filter(|row| row["status"] == "deferred").count(), 2);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 7);
+    let peak = upstream.peak.load(Ordering::SeqCst);
+    assert!((2..=5).contains(&peak), "upstream peak concurrency was {peak}");
+    let cached = body(price(0)).await;
+    assert_eq!(cached["api_calls"], 0);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 7);
+    assert_eq!(db.collection::<Document>("tolls").count_documents(doc! {"vehicle_id": vehicle}).await.unwrap(), 7);
+}
+
+async fn background_pricing_resumes_with_out_of_order_results(db: &Database, upstream: &MockConcurrency) {
+    let vehicle = "rolling-background-fixture";
+    db.collection::<Document>("vehicles")
+        .insert_one(doc! {"vehicle_id": vehicle, "vehicle_type": "5AxlesTruck"})
+        .await.unwrap();
+    let trips = db.collection::<Document>("trips");
+    let ids: Vec<_> = (0..9).map(|_| ObjectId::new()).collect();
+    trips.insert_many(ids.iter().enumerate().map(|(index, id)| doc! {
+        "_id": id, "trip_id": format!("rolling-{index}"), "vehicle_id": vehicle,
+        "status": "detected", "tollguru_type": "5AxlesTruck", "date": "2026-12-01",
+        "gps_csv": if index == 0 { SLOW_GPS } else { GPS },
+    })).await.unwrap();
+    let job_id = ObjectId::new();
+    let results = db.collection::<Document>("processing_job_results");
+    results.insert_one(doc! {"job_id": job_id, "trip_key": ids[8], "trip_id": "rolling-8", "status": "completed"}).await.unwrap();
+    let jobs = db.collection::<Document>("processing_jobs");
+    jobs.insert_one(doc! {"_id": job_id, "status": "running", "total": 9_i64, "vehicles": vehicle,
+        "filter": {"vehicle_id": vehicle, "_id": {"$lte": ids[8]}}}).await.unwrap();
+
+    upstream.calls.store(0, Ordering::SeqCst);
+    tolltally::start_processing_worker(db.clone());
+    let advanced = tokio::time::timeout(Duration::from_secs(5), async {
+        while upstream.calls.load(Ordering::SeqCst) < 6 || results.count_documents(doc! {"job_id": job_id}).await.unwrap() < 5 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await;
+    let slow_completed = results.count_documents(doc! {"job_id": job_id, "trip_key": ids[0]}).await.unwrap();
+    upstream.release_slow.notify_one();
+    assert!(advanced.is_ok(), "the worker did not advance and checkpoint past the slow first trip");
+    assert_eq!(slow_completed, 0);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let job = jobs.find_one(doc! {"_id": job_id}).await.unwrap().unwrap();
+            if job.get_str("status").unwrap() != "running" {
+                assert_eq!(job.get_str("status").unwrap(), "completed");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(results.count_documents(doc! {"job_id": job_id}).await.unwrap(), 9);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 8);
 }
 
 async fn check(db: Database, base: String) {
@@ -262,15 +436,37 @@ async fn explorer_uses_mongodb_and_versions_pricing() {
         "tolltally_explorer_test_{}",
         ObjectId::new().to_hex()
     ));
-    let (stub, upstream) = serve(Router::new().route("/", post(|Query(query): Query<HashMap<String, String>>| async move {
-        assert_eq!(serde_json::from_str::<Value>(&query["vehicle"]).unwrap()["type"], "5AxlesTruck");
-        Json(json!({"route":{"currency":"USD", "tolls":[{"tagCost":15,"cashCost":18,"name":"Fixture plaza"}]}}))
+    let metrics = Arc::new(MockConcurrency::default());
+    let mock_metrics = metrics.clone();
+    let (stub, upstream) = serve(Router::new().route("/", post(move |Query(query): Query<HashMap<String, String>>, csv: String| {
+        let metrics = mock_metrics.clone();
+        async move {
+            assert_eq!(serde_json::from_str::<Value>(&query["vehicle"]).unwrap()["type"], "5AxlesTruck");
+            metrics.calls.fetch_add(1, Ordering::SeqCst);
+            let active = metrics.active.fetch_add(1, Ordering::SeqCst) + 1;
+            metrics.peak.fetch_max(active, Ordering::SeqCst);
+            if csv == SLOW_GPS {
+                metrics.release_slow.notified().await;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            metrics.active.fetch_sub(1, Ordering::SeqCst);
+            Json(json!({"route":{"currency":"USD", "costs":{"minimumTollCost":15,"maximumTollCost":18},
+                "tolls":[{"tagCost":15,"cashCost":18,"name":"Fixture plaza"}]}}))
+        }
     }))).await;
     std::env::set_var("TOLLGURU_API_URL", stub);
     std::env::set_var("TOLLGURU_API_KEY", "local-fixture-key");
+    std::env::set_var("TOLLTALLY_TOLL_WORKERS", "5");
     seed(&db).await;
     let (base, server) = serve(tolltally::app(db.clone())).await;
-    let checked = tokio::spawn(check(db.clone(), base)).await;
+    let test_db = db.clone();
+    let checked = tokio::spawn(async move {
+        check(test_db.clone(), base.clone()).await;
+        cross_midnight_detection(&test_db, &base).await;
+        parallel_pricing(&test_db, &base, &metrics).await;
+        separate_price_scenarios(&test_db, &base).await;
+        background_pricing_resumes_with_out_of_order_results(&test_db, &metrics).await;
+    }).await;
     server.abort();
     upstream.abort();
     db.drop().await.unwrap();

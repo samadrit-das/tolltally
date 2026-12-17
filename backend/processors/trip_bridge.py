@@ -2,27 +2,8 @@
 """JSON stdin/stdout bridge. Rust owns MongoDB; Python only detects trips."""
 from bisect import bisect_right
 import json
-import re
 import sys
 from trip_engine import clean_points, split_vehicle, point_csv, utc
-
-
-def tollguru_vehicle_type(config, default_type):
-    """Use a more specific TollGuru type without changing segmentation thresholds."""
-    raw = str(config.get('vehicle_type') or config.get('type') or '')
-    compact = re.sub(r'[^a-z0-9]', '', raw.lower())
-    explicit = re.fullmatch(r'([2-9])axles?(truck|auto|bus|motorcycle|dualtire|rv|ev)', compact)
-    provider_suffix = {
-        'truck': 'Truck', 'auto': 'Auto', 'bus': 'Bus', 'motorcycle': 'Motorcycle',
-        'dualtire': 'DualTire', 'rv': 'Rv', 'ev': 'EV',
-    }
-    axle = config.get('axle_count') or config.get('axles') or config.get('number_of_axles')
-    if explicit:
-        count, kind = explicit.groups()
-        return f'{count}Axles{provider_suffix[kind]}'
-    if default_type.endswith('Truck') and str(axle) in '23456789' and len(str(axle)) == 1:
-        return f'{axle}AxlesTruck'
-    return default_type
 
 
 def main():
@@ -36,8 +17,8 @@ def main():
     ]
     points, cleaning = clean_points(raw, vehicle_id)
     result = split_vehicle(points, vehicle_id, config, protected,
-                           min_trip_km=float(payload.get('min_trip_km', 1.0)))
-    provider_type = tollguru_vehicle_type(config, result['tollguru_type'])
+                           min_trip_km=float(payload.get('min_trip_km', 1.0)),
+                           recover_verified_ticket_segments=payload.get('recover_verified_ticket_segments') is True)
     trips = []
     # Attribute cleaning issues to the trip whose time window contains the raw point.
     starts = [utc(trip['start']) for trip in result['trips']]
@@ -61,7 +42,6 @@ def main():
         metadata['trip_number'] = i
         _, quality = clean_points(raw_by_trip[i - 1], vehicle_id)
         metadata['gps_quality'] = {**quality, 'gap_count': gap_counts[i - 1]}
-        metadata['tollguru_type'] = provider_type
         # The CSV is stored for TollGuru in a subsequent step. Nothing is sent here.
         metadata['gps_csv'] = point_csv(trip['points'])
         trips.append(metadata)
@@ -70,7 +50,7 @@ def main():
     output = {
         'vehicle_id': vehicle_id,
         'vehicle_class': result['class'],
-        'tollguru_type': provider_type,
+        'tollguru_type': result['tollguru_type'],
         'threshold_minutes': result['threshold_minutes'],
         'threshold_source': result['threshold_source'],
         'cleaning': cleaning,

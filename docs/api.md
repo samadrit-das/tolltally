@@ -25,7 +25,7 @@ Base URL `http://localhost:8080`. The dashboard and download routes below also a
 | `GET /api/toll-explorer/by-date` | Required `from`, `to`, optional `page`, `limit` | `trips` | Daily rollups |
 | `GET /api/toll-explorer/by-vehicle` | Required `vehicle_id`, optional `from`, `to`, `page`, `limit` | `trips` | Daily rollups for one vehicle |
 | `GET /api/toll-explorer/dates/{date}/vehicles` | `page`, `limit` | `trips`, `vehicles` | Vehicle rollups for one UTC day |
-| `POST /api/trips/{id}/recalculate` | Trip ID | `vehicles`, `trips`, `tolls`, `api_responses` | Up to three paid requests, including retries |
+| `POST /api/trips/{id}/recalculate` | Trip ID, optional `cache_only=true` | `vehicles`, `trips`, `tolls`, `api_responses` | Up to three paid requests, including retries. Cache-only mode makes zero provider calls and returns `409` on a miss. |
 | `GET /trips` | `vehicle`, `from`, `to`, `status`, `page`, `limit`, `sort` | `trips` | Smoke passed · UTC date and status filters |
 | `GET /trips/{id}` | Trip ID in path | `trips`, `tolls` | Smoke passed · geometry, tolls and missing resource |
 | `PATCH /api/trips/{id}/bookmark` | JSON `bookmarked` boolean | `trips` | Save or remove a shared local trip bookmark |
@@ -55,6 +55,8 @@ Base URL `http://localhost:8080`. The dashboard and download routes below also a
 
 Batch processing routes return HTTP 200 after processing a batch and report per-vehicle, per-trip, or per-segment failures in their output. For example, an upstream HTTP 429 appears as `error.code = RATE_LIMIT` for the affected trip and stops further upstream calls for the batch.
 
+GPS imports can write up to five MongoDB batches concurrently. Detection starts after those writes settle and processes up to five vehicles concurrently. Each vehicle's trip updates and reconciliation run in order. Toll processing uses a rolling queue for independent trips and legacy vehicle-day groups. A worker takes the next item as soon as it finishes. Set `TOLLTALLY_TOLL_WORKERS` to adjust the per-job limit from 1 to 16 (default 5), within your provider quota. Request budgets are shared across workers, including retries. Background jobs save each result as it finishes and resume by skipping only the trip IDs already recorded. Ticket-aware calculations keep each vehicle's entry and exit sequence ordered.
+
 ## Imports and reports
 
 Example server-side request body `{"file_path":"../data/vehicles.csv","batch_size":500}`. Paths must resolve inside `IMPORT_DIR`. Optional `vehicle_id` imports a single vehicle. The local API accepts one GPS Parquet file up to 500 MiB or one vehicle CSV up to 64 MiB per multipart request. The API streams the upload to `UPLOAD_DIR` or the system temporary directory, so that directory needs enough free disk space for the file. The server validates the extension and identifies the format before passing the file to the processor. An import can partially persist a batch before a later processing or database failure. Use the import ID to check its stored report.
@@ -80,7 +82,9 @@ Detection request example:
 {"vehicles":"921744111967402,900727225836562","date":"2026-12-02","min_trip_km":1.0,"protected_intervals":[]}
 ```
 
-Supply 1–50 vehicle IDs. Omit `date` for a full vehicle history scan, including midnight crossings. An optional protected interval is an object with `vehicle_id`, RFC 3339 `start`, and RFC 3339 `end`. Use reliable ticket entry and exit evidence. A date-scoped run replaces canonical trips overlapping that UTC day. Run the same scope again after changing GPS or vehicle configuration.
+Supply 1–50 vehicle IDs. Use `date` for one UTC date, `from` and `to` for an inclusive UTC date range, or omit all three for a full-history result. Detection segments the same continuous vehicle trace before selecting intersecting trips. A trip retains its original endpoints, and its UTC start day owns the trip for reporting and reconciliation. A later day can return that same trip ID. An older next-day fragment is retired across the boundary only when its GPS observations are an exact subset of the replacement trace. Transaction exports use each toll event's own UTC timestamp when available.
+
+A protected interval is an object with `vehicle_id`, RFC 3339 `start`, and RFC 3339 `end`, backed by verified ticket entry and exit evidence. `recover_verified_ticket_segments: true` can retain a segment containing both ends of such an interval when there are at least two observations and 100 m of movement. The usual TollGuru step still has to confirm a toll. `skipped_segments` describes the rejected segments, nearby observations, and any qualifying interval evidence.
 
 ```json
 {
@@ -92,13 +96,15 @@ Supply 1–50 vehicle IDs. Omit `date` for a full vehicle history scan, includin
 }
 ```
 
-Toll processing request example `{"vehicles":"921744111967402","date":"2026-12-02","max_calls":10}`. This route also accepts `"vehicles":"all"`. The budget applies to upstream attempts including retries, defaults to 10 and is capped at 100. Cached responses consume zero calls. Rows with an exhausted budget are `deferred`.
+Toll processing request example `{"vehicles":"921744111967402","date":"2026-12-02","max_calls":10}`. This route also accepts `"vehicles":"all"`. The budget applies to upstream attempts including retries, defaults to 10 and is capped at 100. `max_calls: 0` permits cache-only normalization and defers cache misses. Cached responses consume zero calls. Existing completed trips keep their published results if a recalculation fails.
 
 ```json
 {"api_calls":1,"results":[{"trip_id":"example_trip","status":"completed","cached":false,"toll_count":3}]}
 ```
 
 A failed result has `status: "failed"`, `error: {code, message}`, and `failure_persisted`. Use `GET /trips/{id}` for the committed toll cost and route.
+
+Trip responses and trip CSV exports expose `minimum_toll_cost`, `maximum_toll_cost`, `express_lane_toll`, `minimum_with_express`, `maximum_with_express`, `currency`, `pricing_complete`, `pricing_source`, and `pricing_status`. Minimum and maximum use their corresponding route prices. Combined prices prefer explicit provider totals and otherwise require both the corresponding base price and express price. Unknown prices are null or blank in CSV. Confirmed toll-free journeys report zeros. The legacy `toll_cost` field remains the selected payment-method charge. A toll with no charge on the selected method has `charge: null` and `pricing_status: "unknown"`, even when the route total is known. The dashboard summary, Toll Explorer, and vehicle overview include `pricing_scenarios` with separate known subtotals by currency and known/unknown trip counts for each basis. Scenario rollups include completed trips only.
 
 The legacy calculation endpoint accepts the same selection, defaults to a one-call budget and keeps its vehicle/day response format, for example `{"api_calls":1,"results":[{"vehicle_id":"921744111967402","date":"2026-12-02","status":"completed","details":"Saved TollGuru response with 3 top-level fields"}]}`.
 

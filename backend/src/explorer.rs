@@ -7,6 +7,7 @@ use mongodb::{
     Database,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 use crate::{
     api::{self, Error},
@@ -127,6 +128,8 @@ async fn groups(db: &Database, filters: &Filters, by_vehicle: bool) -> Result<Va
     let (page, limit, direction) = filters.pagination()?;
     let mut stages = scope(filters)?;
     let key = if by_vehicle { "$vehicle_id" } else { "$date" };
+    let mut pricing = stages.clone();
+    pricing.extend(crate::pricing::rollup(key.into()));
     stages.extend(rollup(key.into(), !by_vehicle));
     let mut items = vec![
         doc! {"$sort": {"_id": if by_vehicle { 1 } else { direction }}},
@@ -139,18 +142,24 @@ async fn groups(db: &Database, filters: &Filters, by_vehicle: bool) -> Result<Va
         ]}});
     }
     stages.push(doc! {"$facet": {"items": items, "count": [{"$count": "total"}]}});
-    let page_data = aggregate(db, "trips", stages)
-        .await?
-        .pop()
-        .unwrap_or_default();
+    let (mut pages, prices) = tokio::try_join!(aggregate(db, "trips", stages), aggregate(db, "trips", pricing))?;
+    let page_data = pages.pop().unwrap_or_default();
+    let mut prices_by_bucket = BTreeMap::<&str, Vec<&Document>>::new();
+    for row in &prices {
+        if let Ok(bucket) = row.get_document("_id").and_then(|key| key.get_str("bucket")) {
+            prices_by_bucket.entry(bucket).or_default().push(row);
+        }
+    }
     let items: Vec<_> = page_data
         .get_array("items")
         .into_iter()
         .flatten()
         .filter_map(Bson::as_document)
         .map(|row| {
-            let summary = metrics(row);
+            let mut summary = metrics(row);
             let id = row.get_str("_id").ok();
+            let prices = id.and_then(|id| prices_by_bucket.get(id)).into_iter().flatten().copied();
+            summary["pricing_scenarios"] = crate::pricing::totals(prices);
             if by_vehicle {
                 let vehicle = row
                     .get_array("vehicle")
@@ -213,15 +222,17 @@ pub async fn overview(
     let stages = scope(&filters)?;
     let mut daily = stages.clone();
     daily.extend([doc! {"$group": {"_id": "$date"}}, doc! {"$count": "days"}]);
+    let mut pricing = stages.clone();
+    pricing.extend(crate::pricing::rollup(Bson::Null));
     let mut all = stages;
     all.extend(rollup(Bson::Null, false));
-    let (all, daily) =
-        tokio::try_join!(aggregate(&db, "trips", all), aggregate(&db, "trips", daily))?;
+    let (all, daily, prices) = tokio::try_join!(aggregate(&db, "trips", all),
+        aggregate(&db, "trips", daily), aggregate(&db, "trips", pricing))?;
     let days = daily
         .first()
         .and_then(|row| api::number(row.get("days")))
         .unwrap_or_default() as u64;
-    Ok(Json(
-        json!({"vehicle": vehicle, "metrics": metrics(&all.into_iter().next().unwrap_or_default()), "active_dates": days}),
-    ))
+    let mut summary = metrics(&all.into_iter().next().unwrap_or_default());
+    summary["pricing_scenarios"] = crate::pricing::totals(&prices);
+    Ok(Json(json!({"vehicle": vehicle, "metrics": summary, "active_dates": days})))
 }

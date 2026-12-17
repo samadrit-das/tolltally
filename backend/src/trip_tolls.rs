@@ -1,6 +1,6 @@
-use axum::{extract::{Path, State}, http::StatusCode, Json};
+use axum::{extract::{Path, Query, State}, http::StatusCode, Json};
 use chrono::DateTime;
-use futures::TryStreamExt;
+use futures::StreamExt;
 use mongodb::{
     bson::{self, doc, Bson, Document},
     Database,
@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -33,6 +34,60 @@ impl Failure {
             code,
             message: message.into(),
         }
+    }
+}
+
+pub(crate) struct CallBudget {
+    state: Mutex<BudgetState>,
+}
+
+pub(crate) fn worker_count() -> usize {
+    std::env::var("TOLLTALLY_TOLL_WORKERS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(api::PROCESSING_WORKERS)
+        .clamp(1, 16)
+}
+
+struct BudgetState {
+    remaining: usize,
+    stopped: bool,
+}
+
+impl BudgetState {
+    fn check(&self) -> Result<(), Failure> {
+        if self.stopped {
+            return Err(Failure::new("BATCH_STOPPED", "A provider error stopped new calls"));
+        }
+        if self.remaining == 0 {
+            return Err(Failure::new("CALL_BUDGET_EXHAUSTED", "TollGuru call budget exhausted"));
+        }
+        Ok(())
+    }
+}
+
+impl CallBudget {
+    pub(crate) fn new(max: usize) -> Self {
+        Self { state: Mutex::new(BudgetState { remaining: max, stopped: false }) }
+    }
+
+    pub(crate) fn take(&self) -> Result<(), Failure> {
+        let mut state = self.state.lock().expect("call budget lock");
+        state.check()?;
+        state.remaining -= 1;
+        Ok(())
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.state.lock().expect("call budget lock").remaining
+    }
+
+    pub(crate) fn stop(&self) {
+        self.state.lock().expect("call budget lock").stopped = true;
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.state.lock().expect("call budget lock").stopped
     }
 }
 
@@ -131,10 +186,23 @@ const PRICE_FIELDS: [&str; 8] = [
         "creditCardCost",
     ];
 
-fn charge(event: &Value) -> Option<(f64, &'static str)> {
-    PRICE_FIELDS
-    .into_iter()
-    .find_map(|key| price(&event[key]).map(|amount| (amount, key)))
+// Prefer a whole-route transponder price, then another whole-route payment
+// method. Event fallback uses the same method for every event in a currency.
+const METHODS: [(&str, &[&str]); 7] = [
+    ("tag", &["tagCost", "tagPriCost"]),
+    ("cash", &["cashCost"]),
+    ("licensePlate", &["licensePlateCost"]),
+    ("prepaidCard", &["prepaidCardCost"]),
+    ("tagSecondary", &["tagSecCost"]),
+    ("creditCard", &["creditCardCost"]),
+    ("unspecified", &["cost"]),
+];
+const ADDITIONAL_PRICE_FIELDS: [&str; 7] = ["tagCostMin", "tagCostMax", "tagPriCostMin", "tagPriCostMax",
+    "licensePlateSecondaryCost", "licensePlateCostMin", "licensePlateCostMax"];
+
+fn event_rate(event: &Document, fields: &[&'static str]) -> Option<(f64, &'static str)> {
+    let rates = event.get_document("payment_rates").ok()?;
+    fields.iter().find_map(|&field| rates.get_f64(field).ok().map(|amount| (amount, field)))
 }
 
 pub(crate) struct Normalized {
@@ -162,6 +230,8 @@ pub(crate) fn normalize(body: &Value, trip: &Document, hash: &str) -> Result<Nor
     };
     if (events.is_empty() && route["hasTolls"] == true)
         || (!events.is_empty() && route["hasTolls"] == false)
+        || (events.is_empty() && ["tag", "cash", "licensePlate", "minimumTollCost", "maximumTollCost"]
+            .into_iter().any(|field| price(&route["costs"][field]).is_some_and(|cost| cost > 0.0)))
     {
         return Err(invalid("TollGuru returned inconsistent toll information"));
     }
@@ -172,26 +242,31 @@ pub(crate) fn normalize(body: &Value, trip: &Document, hash: &str) -> Result<Nor
     let trip_id = trip
         .get_str("trip_id")
         .map_err(|_| invalid("Stored trip ID is missing"))?;
-    let mut totals = BTreeMap::<String, (f64, i64)>::new();
     let mut records = Vec::new();
     for (index, event) in events.iter().enumerate() {
-        let (charge, basis) = charge(event).ok_or_else(|| {
-            Failure::new(
-                "INVALID_UPSTREAM_RESPONSE",
-                format!("Toll event {} has no usable charge", index + 1),
-            )
-        })?;
+        if !event.is_object() {
+            return Err(invalid("Toll event is not an object"));
+        }
         let currency = event["currency"]
             .as_str()
             .filter(|currency| !currency.is_empty())
-            .or_else(|| event[basis]["currency"].as_str().filter(|s| !s.is_empty()))
+            .or_else(|| PRICE_FIELDS.into_iter().find_map(|key| {
+                price(&event[key])?;
+                event[key]["currency"].as_str().filter(|code| !code.is_empty())
+            }))
             .or(route_currency)
-            .ok_or_else(|| invalid("A toll event has no currency"))?
-            .to_uppercase();
-        let payment_rates: Document = PRICE_FIELDS.into_iter().filter(|key| *key != "cost").filter_map(|key| {
+            .map(str::to_ascii_uppercase);
+        let payment_rates: Document = PRICE_FIELDS.into_iter().filter_map(|key| {
             let amount = &event[key];
-            let same_currency = amount["currency"].as_str().is_none_or(|code| code.eq_ignore_ascii_case(&currency));
+            let same_currency = amount["currency"].as_str().is_none_or(|code| {
+                currency.as_deref().is_some_and(|currency| code.eq_ignore_ascii_case(currency))
+            });
             price(amount).filter(|_| same_currency).map(|amount| (key.to_owned(), Bson::Double(amount)))
+        }).collect();
+        let available_rates: Document = PRICE_FIELDS.into_iter().chain(ADDITIONAL_PRICE_FIELDS).filter_map(|key| {
+            let amount = price(&event[key])?;
+            let rate_currency = event[key]["currency"].as_str().or(currency.as_deref());
+            Some((key.to_owned(), Bson::Document(doc! {"amount": amount, "currency": rate_currency})))
         }).collect();
         let entry = value(event, &["entry", "start"]);
         let exit = value(event, &["exit", "end"]);
@@ -219,9 +294,6 @@ pub(crate) fn normalize(body: &Value, trip: &Document, hash: &str) -> Result<Nor
             .and_then(|time| api::timestamp(&Bson::DateTime(*time)))
             .map(|instant| instant.date_naive().to_string())
             .or_else(|| trip.get_str("date").ok().map(str::to_owned));
-        let total = totals.entry(currency.clone()).or_default();
-        total.0 += charge;
-        total.1 += 1;
         records.push(doc! {
             "toll_id": api::fingerprint(&[trip_id, hash, &index.to_string()]),
             "trip_id": trip_id, "request_hash": hash, "event_number": index as i64 + 1,
@@ -230,41 +302,101 @@ pub(crate) fn normalize(body: &Value, trip: &Document, hash: &str) -> Result<Nor
             "road": event["road"].as_str().or_else(|| exit["road"].as_str()).or_else(|| entry["road"].as_str()),
             "toll_type": toll_type, "provider_type": provider_type,
             "provider_id": bson::to_bson(&event["id"]).map_err(|_| invalid("Invalid upstream toll ID"))?,
-            "charge": charge, "charge_basis": basis, "currency": currency, "timestamp": timestamp, "date": date,
-            "payment_rates": payment_rates,
+            "charge": Bson::Null, "charge_basis": Bson::Null, "pricing_status": "unknown",
+            "currency": currency, "timestamp": timestamp, "date": date,
+            "payment_rates": payment_rates, "available_payment_rates": available_rates,
+            "is_express_toll": event["isExpressToll"].as_bool(),
             "entry_name": entry_name, "exit_name": exit_name, "entry_time": entry_time, "exit_time": exit_time,
             "entry_coordinates": point(entry).map(|p| p.to_vec()),
             "exit_coordinates": point(exit).map(|p| p.to_vec()),
             "coordinates": position.map(|p| p.to_vec()),
         });
     }
-    if totals.is_empty() {
-        if let Some(currency) = route_currency {
-            totals.insert(currency.to_uppercase(), (0.0, 0));
+    let mut groups = BTreeMap::<String, Vec<usize>>::new();
+    for (i, event) in records.iter().enumerate() {
+        if let Ok(currency) = event.get_str("currency") {
+            groups.entry(currency.to_owned()).or_default().push(i);
         }
     }
-    let breakdown: Vec<_> = totals
-        .iter()
-        .map(|(currency, (cost, count))| {
-            doc! {"currency": currency, "cost": cost, "toll_count": count}
-        })
-        .collect();
-    let currency = (totals.len() == 1)
-        .then(|| totals.keys().next().map(String::as_str))
-        .flatten();
-    let cost = match totals.len() {
-        0 if records.is_empty() => Some(0.0),
-        1 => totals.values().next().map(|total| total.0),
-        _ => None,
+    if records.is_empty() {
+        if let Some(currency) = route_currency {
+            groups.insert(currency.to_ascii_uppercase(), Vec::new());
+        }
+    }
+    let single_currency = (groups.len() == 1).then(|| groups.keys().next()).flatten();
+    let route_cost = |field: &str| {
+        let currency = single_currency?;
+        let rate = &route["costs"][field];
+        let reported = rate["currency"].as_str().or(route_currency);
+        if reported.is_some_and(|reported| !reported.eq_ignore_ascii_case(currency)) {
+            return None;
+        }
+        price(rate)
     };
-    let price_range = currency.and_then(|currency| {
-        let first = records.first()?.get_document("payment_rates").ok()?;
-        let totals: Vec<f64> = first.keys().filter_map(|method| {
-            records.iter().map(|event| event.get_document("payment_rates").ok()?.get_f64(method).ok()).sum::<Option<f64>>()
+    let mut breakdown = Vec::new();
+    let mut complete = records.iter().all(|event| event.get_str("currency").is_ok());
+    for (currency, indices) in &groups {
+        let choices = METHODS.map(|(method, fields)| {
+            let authoritative = route_cost(method);
+            let event_total = indices.iter().map(|&index| event_rate(&records[index], fields).map(|rate| rate.0)).sum::<Option<f64>>();
+            (method, fields, authoritative, event_total)
+        });
+        let chosen = choices.iter().find(|choice| choice.2.is_some())
+            .or_else(|| choices.iter().find(|choice| choice.3.is_some()))
+            .or_else(|| choices.iter().find(|choice| indices.iter().any(|&i| event_rate(&records[i], choice.1).is_some())));
+        let amount = if let Some(&(method, fields, route_total, event_total)) = chosen {
+            for &index in indices {
+                let event = &mut records[index];
+                if let Some((amount, basis)) = event_rate(event, fields) {
+                    event.extend(doc! {"charge": amount, "charge_basis": basis, "pricing_status": "known"});
+                }
+            }
+            let amount = route_total.or(event_total);
+            if let Some(cost) = amount {
+                breakdown.push(doc! {"currency": currency, "cost": cost, "toll_count": indices.len() as i64,
+                    "pricing_method": method, "pricing_source": if route_total.is_some() { "route" } else { "events" }});
+            }
+            amount
+        } else {
+            None
+        };
+        complete &= amount.is_some();
+    }
+    let currency = single_currency.map(String::as_str);
+    let cost = if records.is_empty() { Some(0.0) } else if complete && currency.is_some() {
+        breakdown.first().and_then(|row| row.get_f64("cost").ok())
+    } else { None };
+    let zero = records.is_empty().then_some(0.0);
+    let minimum = zero.or_else(|| route_cost("minimumTollCost"));
+    let maximum = zero.or_else(|| route_cost("maximumTollCost"));
+    let range = minimum.zip(maximum).filter(|(min, max)| min <= max)
+        .and_then(|(min, max)| currency.map(|currency| doc! {"currency": currency, "min": min, "max": max}));
+    let express_rates: Document = ["tagCostMin", "tagCost", "tagCostMax", "licensePlateCostMin", "licensePlateCost", "licensePlateCostMax"]
+        .into_iter().filter_map(|field| price(&route["costs"]["expressLanes"][field]).map(|amount| (field.to_owned(), Bson::Double(amount)))).collect();
+    let flat_express = route_cost("expressLaneToll").or_else(|| route_cost("expressTollCost"));
+    let no_express = (route["hasExpressTolls"] == false || route["summary"]["hasExpressTolls"] == false
+        || body["summary"]["hasExpressTolls"] == false).then_some(0.0);
+    let nested_rate = |field| currency.and_then(|_| express_rates.get_f64(field).ok());
+    let express = zero.or(flat_express).or_else(|| nested_rate("tagCost")).or(no_express);
+    // A variable express price has its own bounds. A tag estimate alone
+    // cannot supply an unknown express maximum.
+    let express_minimum = flat_express.or_else(|| nested_rate("tagCostMin")).or(no_express)
+        .or_else(|| express.filter(|&cost| cost == 0.0));
+    let express_maximum = flat_express.or_else(|| nested_rate("tagCostMax")).or(no_express)
+        .or_else(|| express.filter(|&cost| cost == 0.0 && express_rates.values().all(|rate| rate.as_f64() == Some(0.0))));
+    let minimum_with_express = zero.or_else(|| route_cost("minimumTollCostWithExpress"))
+        .or_else(|| minimum.zip(express_minimum).map(|(base, express)| base + express));
+    let maximum_with_express = zero.or_else(|| route_cost("maximumTollCostWithExpress"))
+        .or_else(|| maximum.zip(express_maximum).map(|(base, express)| base + express));
+    let scenarios = [minimum, maximum, express, minimum_with_express, maximum_with_express];
+    let priced = scenarios.iter().filter(|amount| amount.is_some()).count();
+    let pricing_source = if zero.is_some() { "confirmed_toll_free" } else if priced > 0 { "provider_route" } else { "unavailable" };
+    let route_rates: Document = ["tag", "cash", "licensePlate", "prepaidCard", "tagAndCash", "minimumTollCost", "maximumTollCost",
+        "expressLaneToll", "expressTollCost"].into_iter().filter_map(|field| {
+            let rate = &route["costs"][field];
+            price(rate).map(|amount| (field.to_owned(), Bson::Document(doc! {"amount": amount,
+                "currency": rate["currency"].as_str().or(route_currency).or(currency)})))
         }).collect();
-        (totals.len() >= 2).then(|| doc! {"currency": currency,
-            "min": totals.iter().copied().reduce(f64::min), "max": totals.iter().copied().reduce(f64::max)})
-    });
     let mut stored_route = doc! {"polyline": route["polyline"].as_str().or_else(|| route["geometry"].as_str())};
     if route["geometry"]["type"] == "LineString" {
         if let Ok(geometry) = bson::to_bson(&route["geometry"]) {
@@ -277,20 +409,27 @@ pub(crate) fn normalize(body: &Value, trip: &Document, hash: &str) -> Result<Nor
             "toll_cost": cost, "currency": currency, "cost_by_currency": breakdown,
             "toll_count": events.len() as i64,
             "route": stored_route,
-            "toll_price_range": price_range,
+            "toll_price_range": range, "pricing_complete": priced == scenarios.len(),
+            "pricing_source": pricing_source,
+            "pricing_status": if priced == scenarios.len() { "complete" } else if priced == 0 { "unavailable" } else { "partial" },
+            "minimum_toll_cost": minimum, "maximum_toll_cost": maximum,
+            "minimum_with_express": minimum_with_express, "maximum_with_express": maximum_with_express,
+            "route_payment_rates": route_rates, "comparable_minimum_toll": minimum,
+            "express_lane_toll": express, "express_lane_rates": express_rates,
+            "comparable_minimum_with_express": minimum_with_express,
         },
     })
 }
 
-pub(crate) fn stored_payment_details(trip: &Document, hash: &str, body: &str, events: &mut [Document]) -> Option<Bson> {
-    let normalized = normalize(&serde_json::from_str(body).ok()?, trip, hash).ok()?;
+pub(crate) fn stored_payment_details(trip: &Document, hash: &str, body: &str, events: &mut [Document]) {
+    let Ok(parsed) = serde_json::from_str(body) else { return };
+    let Ok(normalized) = normalize(&parsed, trip, hash) else { return };
     for event in events {
         if let Some(rates) = normalized.events.iter().find(|candidate| candidate.get("toll_id") == event.get("toll_id"))
             .and_then(|candidate| candidate.get("payment_rates")) {
             event.insert("payment_rates", rates.clone());
         }
     }
-    normalized.totals.get("toll_price_range").cloned()
 }
 
 fn log_upstream(
@@ -336,12 +475,16 @@ pub(crate) async fn request(
     vehicle: &str,
     remaining: &mut usize,
     id: &str,
+    budget: Option<&CallBudget>,
 ) -> Result<(String, u16), Failure> {
     if *remaining == 0 {
         return Err(Failure::new(
             "CALL_BUDGET_EXHAUSTED",
             "TollGuru call budget exhausted",
         ));
+    }
+    if let Some(budget) = budget {
+        budget.state.lock().expect("call budget lock").check()?;
     }
     let key = std::env::var("TOLLGURU_API_KEY")
         .ok()
@@ -350,6 +493,9 @@ pub(crate) async fn request(
     let vehicle_type = vehicle;
     let vehicle = json!({"type": vehicle}).to_string();
     for attempt in 0..3 {
+        if let Some(budget) = budget {
+            budget.take()?;
+        }
         *remaining -= 1;
         let response = client
             .post(url)
@@ -467,7 +613,7 @@ pub(crate) async fn request(
         if network_error {
             log_upstream(id, url, csv, vehicle_type, None, "", &failure);
         }
-        if !retryable || attempt == 2 || *remaining == 0 || delay > 10 {
+        if !retryable || attempt == 2 || *remaining == 0 || budget.is_some_and(|budget| budget.remaining() == 0) || delay > 10 {
             return Err(failure);
         }
         tokio::time::sleep(Duration::from_secs(delay)).await;
@@ -481,6 +627,7 @@ async fn process_trip(
     url: &str,
     trip: &Document,
     remaining: &mut usize,
+    budget: Option<&CallBudget>,
 ) -> Result<(bool, usize), Failure> {
     let invalid = |message| Failure::new("INVALID_TRIP", message);
     let database_error = |error| {
@@ -509,8 +656,8 @@ async fn process_trip(
         .await
         .map_err(database_error)?
         .ok_or_else(|| invalid("Vehicle configuration is missing"))?;
-    let vehicle = crate::vehicle_settings::configured_class(&config)
-        .or_else(|| trip.get_str("tollguru_type").ok()).ok_or_else(|| invalid("Trip has no TollGuru vehicle type"))?;
+    let vehicle = crate::vehicle_settings::pricing_class(&config, trip.get_str("tollguru_type").ok())
+        .ok_or_else(|| invalid("Trip has no TollGuru vehicle type"))?;
     let revision = config.get_str("toll_config_revision").ok();
     let mut inputs = vec![csv, vehicle, url, "osrm", "isAsync=false"];
     if let Some(revision) = revision {
@@ -527,8 +674,11 @@ async fn process_trip(
         .and_then(|response| response.get_str("response").ok())
     {
         Some(body) => (body.to_owned(), 200),
-        None => request(client, url, csv, vehicle, remaining, id).await?,
+        None => request(client, url, csv, vehicle, remaining, id, budget).await?,
     };
+    // Stage a full, deterministic event set before switching the canonical trip.
+    // The raw cache keeps its original key so a normalization upgrade costs no API call.
+    let publication = api::fingerprint(&[&hash, "payment-methods-v3", &body]);
     let normalized = serde_json::from_str(&body)
         .map_err(|_| {
             Failure::new(
@@ -536,7 +686,7 @@ async fn process_trip(
                 "TollGuru returned malformed JSON",
             )
         })
-        .and_then(|parsed| normalize(&parsed, trip, &hash))
+        .and_then(|parsed| normalize(&parsed, trip, &publication))
         .inspect_err(|failure| {
             log_upstream(id, url, csv, vehicle, Some(http_status), &body, failure)
         })?;
@@ -555,18 +705,8 @@ async fn process_trip(
             .map_err(database_error)?;
     }
     let count = events.len();
-    if trip.get_str("status").ok() == Some("completed")
-        && trip.get_str("request_hash").ok() == Some(&hash)
-    {
-        return Ok((true, count));
-    }
-    if let Ok(previous) = trip.get_str("request_hash") {
-        let snapshot: Document = ["vehicle_id", "trip_id", "date", "request_hash", "toll_count", "toll_cost", "currency", "cost_by_currency",
-            "toll_price_range", "priced_vehicle_type", "tollguru_type", "toll_config_revision", "updated_at"].into_iter()
-            .filter_map(|field| trip.get(field).map(|value| (field.to_owned(), value.clone()))).collect();
-        db.collection::<Document>("trip_toll_history").update_one(
-            doc! {"_id": api::fingerprint(&[id, previous])}, doc! {"$setOnInsert": snapshot},
-        ).upsert(true).await.map_err(database_error)?;
+    if trip.get_str("request_hash").ok() != Some(publication.as_str()) {
+        archive_pricing(db, id, trip).await.map_err(database_error)?;
     }
     for event in events {
         tolls
@@ -579,12 +719,17 @@ async fn process_trip(
             .map_err(database_error)?;
     }
     totals.extend(
-        doc! {"status": "completed", "request_hash": &hash, "updated_at": bson::DateTime::now(),
+        doc! {"status": "completed", "request_hash": &publication, "pricing_input_hash": &hash,
             "priced_vehicle_type": vehicle, "toll_config_revision": revision},
     );
+    if totals.iter().all(|(field, value)| trip.get(field) == Some(value)) {
+        return Ok((cached.is_some(), count));
+    }
+    totals.insert("updated_at", bson::DateTime::now());
     let result = trips
         .update_one(
             doc! {"trip_id": id, "source_hash": trip.get("source_hash").cloned(),
+            "request_hash": trip.get("request_hash").cloned(),
             "status": {"$ne": "superseded"}},
             doc! {"$set": totals, "$unset": {"error": ""}},
         )
@@ -599,7 +744,31 @@ async fn process_trip(
     Ok((cached.is_some(), count))
 }
 
-pub async fn recalculate(State(db): State<Database>, Path(id): Path<String>) -> Result<Json<Value>, Error> {
+pub(crate) async fn archive_pricing(db: &Database, id: &str, trip: &Document) -> mongodb::error::Result<()> {
+    let Ok(previous) = trip.get_str("request_hash") else { return Ok(()); };
+    let snapshot: Document = ["vehicle_id", "trip_id", "date", "request_hash", "toll_count", "toll_cost", "currency", "cost_by_currency",
+        "toll_price_range", "priced_vehicle_type", "tollguru_type", "toll_config_revision", "updated_at",
+        "pricing_input_hash", "pricing_complete", "route_payment_rates", "comparable_minimum_toll",
+        "express_lane_toll", "express_lane_rates", "comparable_minimum_with_express", "minimum_toll_cost", "maximum_toll_cost",
+        "minimum_with_express", "maximum_with_express", "pricing_source", "pricing_status"].into_iter()
+        .filter_map(|field| trip.get(field).map(|value| (field.to_owned(), value.clone()))).collect();
+    db.collection::<Document>("trip_toll_history").update_one(
+        doc! {"_id": api::fingerprint(&[id, previous])}, doc! {"$setOnInsert": snapshot},
+    ).upsert(true).await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct RecalculateOptions {
+    #[serde(default)]
+    cache_only: bool,
+}
+
+pub async fn recalculate(
+    State(db): State<Database>,
+    Path(id): Path<String>,
+    Query(options): Query<RecalculateOptions>,
+) -> Result<Json<Value>, Error> {
     let _processing = api::PROCESSING.try_lock().map_err(|_| (StatusCode::CONFLICT, "Trip or toll processing is already running".into()))?;
     let trip = db.collection::<Document>("trips").find_one(doc! {"trip_id": &id, "status": {"$ne": "superseded"}})
         .await.map_err(api::internal)?.ok_or_else(|| api::not_found("Trip does not exist"))?;
@@ -607,10 +776,17 @@ pub async fn recalculate(State(db): State<Database>, Path(id): Path<String>) -> 
         return Err((StatusCode::CONFLICT, "This trip is managed by ticket-aware pricing".into()));
     }
     let (client, url) = client()?;
-    let mut remaining = 3;
-    let (cached, count) = process_trip(&db, &client, &url, &trip, &mut remaining).await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.message))?;
-    Ok(Json(json!({"trip_id": id, "status": "completed", "cached": cached, "toll_count": count, "api_calls": 3 - remaining})))
+    let budget = if options.cache_only { 0 } else { 3 };
+    let mut remaining = budget;
+    let (cached, count) = process_trip(&db, &client, &url, &trip, &mut remaining, None).await
+        .map_err(|error| {
+            if options.cache_only && error.code == "CALL_BUDGET_EXHAUSTED" {
+                (StatusCode::CONFLICT, "No cached TollGuru response matches this trip and its current pricing configuration".into())
+            } else {
+                (StatusCode::BAD_GATEWAY, error.message)
+            }
+        })?;
+    Ok(Json(json!({"trip_id": id, "status": "completed", "cached": cached, "toll_count": count, "api_calls": budget - remaining})))
 }
 
 pub async fn process(
@@ -619,8 +795,8 @@ pub async fn process(
 ) -> Result<Json<Value>, Error> {
     let filter = trip_filter(&input)?;
     let max = input.max_calls.unwrap_or(10);
-    if !(1..=100).contains(&max) {
-        return Err(api::bad("max_calls must be between 1 and 100"));
+    if max > 100 {
+        return Err(api::bad("max_calls must be between 0 and 100"));
     }
     process_request(db, filter, max).await
 }
@@ -673,7 +849,7 @@ async fn persist_failure(db: &Database, trip: &Document, id: &str, error: &Failu
     let trips = db.collection::<Document>("trips");
     let details = doc! {"code": error.code, "message": &error.message};
     trips.update_one(doc! {"trip_id": id, "source_hash": trip.get("source_hash").cloned(),
-                    "status": {"$ne": "superseded"}}, doc! {
+                    "status": {"$nin": ["completed", "superseded"]}}, doc! {
                         "$set": {"status": "failed", "error": details, "toll_count": null, "toll_cost": null,
                             "currency": null, "updated_at": bson::DateTime::now()},
                         "$unset": {"request_hash": "", "route": "", "cost_by_currency": ""}
@@ -685,10 +861,11 @@ pub(crate) async fn job_trip(
     client: &reqwest::Client,
     url: &str,
     trip: &Document,
+    budget: &CallBudget,
 ) -> Document {
     let id = trip.get_str("trip_id").unwrap_or_default();
     let mut remaining = 3;
-    let mut row = match process_trip(db, client, url, trip, &mut remaining).await {
+    let mut row = match process_trip(db, client, url, trip, &mut remaining, Some(budget)).await {
         Ok((cached, count)) => {
             let mut row =
                 doc! {"status": "completed", "cached": cached, "toll_count": count as i64};
@@ -705,11 +882,15 @@ pub(crate) async fn job_trip(
             }
             row
         }
+        Err(error) if error.code == "BATCH_STOPPED" => {
+            doc! {"status": "deferred", "code": error.code, "reason": error.message}
+        }
         Err(error) => {
             let persisted = if matches!(
                 error.code,
                 "CONFIGURATION_ERROR" | "DATABASE_ERROR" | "RATE_LIMIT"
             ) {
+                budget.stop();
                 false
             } else {
                 persist_failure(db, trip, id, &error).await
@@ -734,32 +915,57 @@ async fn process_request(db: Database, filter: Document, max: usize) -> Result<J
     })?;
     let (client, url) = client()?;
     let trips = db.collection::<Document>("trips");
-    let mut cursor = trips
+    let cursor = trips
         .find(filter)
         .sort(doc! {"start_time": 1, "trip_id": 1})
         .await
         .map_err(api::internal)?;
-    let mut remaining = max;
-    let mut results = Vec::new();
-    while let Some(trip) = cursor.try_next().await.map_err(api::internal)? {
-        let id = trip.get_str("trip_id").map_err(api::internal)?;
-        match process_trip(&db, &client, &url, &trip, &mut remaining).await {
-            Ok((cached, count)) => results.push(json!({"trip_id": id, "status": "completed", "cached": cached, "toll_count": count})),
-            Err(error) if error.code == "CALL_BUDGET_EXHAUSTED" => {
-                results.push(json!({"trip_id": id, "status": "deferred", "error": {"code": error.code, "message": error.message}}));
+    let budget = CallBudget::new(max);
+    let mut workers = cursor
+        .take_while(|_| futures::future::ready(!budget.is_stopped()))
+        .enumerate()
+        .map(|(index, row)| {
+            let (db, client, url, budget) = (&db, &client, &url, &budget);
+            async move {
+                let trip = row.map_err(|error| {
+                    budget.stop();
+                    api::internal(error)
+                })?;
+                let id = trip.get_str("trip_id").map_err(|error| {
+                    budget.stop();
+                    api::internal(error)
+                })?;
+                let mut remaining = 3;
+                let result = match process_trip(db, client, url, &trip, &mut remaining, Some(budget)).await {
+                    Ok((cached, count)) => json!({"trip_id": id, "status": "completed", "cached": cached, "toll_count": count}),
+                    Err(error) if matches!(error.code, "CALL_BUDGET_EXHAUSTED" | "BATCH_STOPPED") =>
+                        json!({"trip_id": id, "status": "deferred", "error": {"code": error.code, "message": error.message}}),
+                    Err(error) => {
+                        if matches!(error.code, "RATE_LIMIT" | "CONFIGURATION_ERROR") {
+                            budget.stop();
+                        }
+                        let persisted = persist_failure(db, &trip, id, &error).await;
+                        json!({"trip_id": id, "status": "failed", "failure_persisted": persisted,
+                            "error": {"code": error.code, "message": error.message}})
+                    }
+                };
+                Ok::<_, Error>((index, result))
             }
-            Err(error) => {
-                let persisted = persist_failure(&db, &trip, id, &error).await;
-                results.push(json!({"trip_id": id, "status": "failed", "failure_persisted": persisted,
-                    "error": {"code": error.code, "message": error.message}}));
-                if matches!(error.code, "RATE_LIMIT" | "CONFIGURATION_ERROR") {
-                    break;
-                }
-            }
+        })
+        .buffer_unordered(worker_count());
+    let mut rows = Vec::new();
+    let mut first_error = None;
+    while let Some(row) = workers.next().await {
+        match row {
+            Ok(row) => rows.push(row),
+            Err(error) => { first_error.get_or_insert(error); }
         }
     }
+    if let Some(error) = first_error { return Err(error); }
+    rows.sort_unstable_by_key(|(index, _)| *index);
+    let results: Vec<_> = rows.into_iter().map(|(_, result)| result).collect();
     Ok(Json(
-        json!({"api_calls": max - remaining, "results": results}),
+        json!({"api_calls": max - budget.remaining(), "results": results}),
     ))
 }
 
@@ -781,51 +987,109 @@ mod tests {
     }
 
     #[test]
-    fn missing_tolls_and_unpriced_events_fail_explicitly() {
+    fn preserves_unpriced_events_and_uses_authoritative_total() {
         let trip = doc! {"trip_id": "one", "vehicle_id": "19"};
         assert!(normalize(&json!({"route":{}}), &trip, "hash").is_err());
-        let error = normalize(
+        let result = normalize(
             &json!({"summary":{"currency":"USD"},"route":{
-                "costs":{"tag":5.0},
+                "costs":{"tag":7.0,"minimumTollCost":6.0,"maximumTollCost":8.0,"expressLaneToll":1.0},
                 "tolls":[{"tagCost":5.0},{"type":"barrier","tagCost":false,"cashCost":{"amount":-1}}]
             }}),
             &trip,
             "hash",
         )
-        .err()
         .unwrap();
-        assert_eq!(error.code, "INVALID_UPSTREAM_RESPONSE");
-        assert_eq!(error.message, "Toll event 2 has no usable charge");
+        assert_eq!(result.events[1]["charge"], Bson::Null);
+        assert_eq!(result.events[1].get_str("pricing_status"), Ok("unknown"));
+        assert_eq!(result.totals.get_f64("toll_cost"), Ok(7.0));
+        assert_eq!(result.totals.get_f64("comparable_minimum_toll"), Ok(6.0));
+        assert_eq!(result.totals.get_f64("comparable_minimum_with_express"), Ok(7.0));
+        assert_eq!(result.totals.get_bool("pricing_complete"), Ok(true));
         let result = normalize(&json!({"route":{"hasTolls":false}}), &trip, "hash").unwrap();
         assert!(result.events.is_empty());
         assert_eq!(result.totals.get_f64("toll_cost").unwrap(), 0.0);
+        assert!(normalize(&json!({"status":"failed","route":{"tolls":[]}}), &trip, "hash").is_err());
     }
 
     #[test]
-    fn accepts_wrapped_amounts_and_additional_payment_rates() {
+    fn selects_one_complete_payment_method_and_keeps_alternatives() {
         let trip = doc! {"trip_id": "one", "vehicle_id": "19"};
         let result = normalize(
             &json!({"route":{"currency":"USD","tolls":[
                 {"tagCost":{"value":null,"amount":" 2.50 ","currency":"USD"},"cashCost":10},
-                {"tagCost":false,"tagSecCost":1.5},
-                {"creditCardCost":{"value":3.0}},
+                {"cashCost":2,"tagSecCost":1.5},
+                {"cashCost":3,"creditCardCost":{"value":3.0}},
                 {"cashCost":{"value":0},"licensePlateCost":4.0}
             ]}}),
             &trip,
             "hash",
         )
         .unwrap();
-        assert_eq!(result.totals.get_f64("toll_cost").unwrap(), 7.0);
-        for (event, (amount, basis)) in result.events.iter().zip([
-            (2.5, "tagCost"),
-            (1.5, "tagSecCost"),
-            (3.0, "creditCardCost"),
-            (0.0, "cashCost"),
-        ]) {
+        assert_eq!(result.totals.get_f64("toll_cost").unwrap(), 15.0);
+        assert_eq!(result.totals["toll_price_range"], Bson::Null);
+        assert_eq!(result.events[0].get_document("payment_rates").unwrap().get_f64("tagCost"), Ok(2.5));
+        for (event, amount) in result.events.iter().zip([10.0, 2.0, 3.0, 0.0]) {
             assert_eq!(event.get_f64("charge").unwrap(), amount);
-            assert_eq!(event.get_str("charge_basis").unwrap(), basis);
+            assert_eq!(event.get_str("charge_basis").unwrap(), "cashCost");
         }
         assert_eq!(result.events.len(), 4);
+    }
+
+    #[test]
+    fn incomplete_method_never_substitutes_other_event_prices() {
+        let trip = doc! {"trip_id": "one", "vehicle_id": "19"};
+        let result = normalize(&json!({"route":{"currency":"USD","tolls":[
+            {"tagCost":2.5}, {"cashCost":8}, {"licensePlateCost":9}, {}
+        ]}}), &trip, "hash").unwrap();
+        assert_eq!(result.totals["toll_cost"], Bson::Null);
+        assert_eq!(result.totals.get_bool("pricing_complete"), Ok(false));
+        assert_eq!(result.events.iter().filter(|event| event["charge"] != Bson::Null).count(), 1);
+        assert_eq!(result.events.len(), 4);
+    }
+
+    #[test]
+    fn scenario_bounds_stay_independent_of_selected_payment_and_express() {
+        let trip = doc! {"trip_id": "one", "vehicle_id": "19"};
+        let result = normalize(&json!({"route":{"currency":"USD","costs":{
+            "tag":8.0,"licensePlate":99.0,"minimumTollCost":7.0,
+            "expressLanes":{"tagCostMin":1.0,"tagCost":2.0,"tagCostMax":3.0}
+        },"tolls":[{}]}}), &trip, "test").unwrap();
+        assert_eq!(result.totals.get_f64("minimum_toll_cost"), Ok(7.0));
+        assert_eq!(result.totals["maximum_toll_cost"], Bson::Null);
+        assert_eq!(result.totals["maximum_with_express"], Bson::Null);
+        assert_eq!(result.totals.get_f64("minimum_with_express"), Ok(8.0));
+        assert_eq!(result.totals.get_f64("express_lane_toll"), Ok(2.0));
+        assert_eq!(result.totals.get_str("pricing_status"), Ok("partial"));
+        assert_eq!(result.events[0]["charge"], Bson::Null);
+
+        let known = normalize(&json!({"route":{"currency":"USD","costs":{
+            "tag":8.0,"maximumTollCost":30.0,"maximumTollCostWithExpress":34.0
+        },"tolls":[{}]}}), &trip, "test").unwrap();
+        assert_eq!(known.totals["minimum_toll_cost"], Bson::Null);
+        assert_eq!(known.totals.get_f64("maximum_toll_cost"), Ok(30.0));
+        assert_eq!(known.totals.get_f64("maximum_with_express"), Ok(34.0));
+        assert_eq!(known.totals["express_lane_toll"], Bson::Null);
+
+        let free = normalize(&json!({"route":{"hasTolls":false}}), &trip, "test").unwrap();
+        for field in crate::pricing::FIELDS {
+            assert_eq!(free.totals.get_f64(field), Ok(0.0));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the archived priority-vehicle response as TOLLTALLY_REPLAY_RESPONSE"]
+    fn archived_december_route_preserves_unknown_ticket_and_total() {
+        let path = std::env::var_os("TOLLTALLY_REPLAY_RESPONSE").expect("provide an archived response path");
+        let body = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let trip = doc! {"trip_id": "archived", "vehicle_id": "901286213253844"};
+        let result = normalize(&body, &trip, "replay").unwrap();
+        assert_eq!(result.events.len(), 3);
+        assert_eq!(result.events[0]["charge"], Bson::Null);
+        assert_eq!(result.totals.get_f64("toll_cost"), Ok(57.79));
+        assert_eq!(result.totals.get_f64("comparable_minimum_toll"), Ok(57.79));
+        assert_eq!(result.totals.get_f64("comparable_minimum_with_express"), Ok(57.79));
+        assert_eq!(result.totals.get_f64("maximum_toll_cost"), Ok(111.83));
+        assert_eq!(result.totals.get_bool("pricing_complete"), Ok(true));
     }
 
     #[test]

@@ -30,20 +30,26 @@ use std::{
 static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
 static JOB_CHANGES: LazyLock<tokio::sync::watch::Sender<()>> =
     LazyLock::new(|| tokio::sync::watch::Sender::new(()));
-const BATCH_SIZE: i64 = 25;
-
 pub fn start(db: Database) {
     if WORKER_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
     tokio::spawn(async move {
+        let mut changes = JOB_CHANGES.subscribe();
         loop {
-            match run_batch(&db).await {
+            match run_job(&db).await {
                 Ok(true) => continue,
-                Ok(false) => {}
-                Err((_, error)) => api::log("toll_worker_error", json!({"reason": error})),
+                Ok(false) => {
+                    tokio::select! {
+                        _ = changes.changed() => {},
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                    }
+                }
+                Err((_, error)) => {
+                    api::log("toll_worker_error", json!({"reason": error}));
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });
 }
@@ -95,7 +101,7 @@ pub async fn create(
     Ok((StatusCode::ACCEPTED, Json(json!({"id": id.to_hex()}))))
 }
 
-async fn run_batch(db: &Database) -> Result<bool, Error> {
+async fn run_job(db: &Database) -> Result<bool, Error> {
     let jobs = db.collection::<Document>("processing_jobs");
     let results = db.collection::<Document>("processing_job_results");
     let Some(job) = jobs
@@ -119,29 +125,75 @@ async fn run_batch(db: &Database) -> Result<bool, Error> {
         JOB_CHANGES.send_replace(());
     }
     let (client, url) = trip_tolls::client()?;
-    let mut filter = job.get_document("filter").map_err(api::internal)?.clone();
-    if let Some(last) = results
-        .find_one(doc! {"job_id": id})
-        .sort(doc! {"trip_key": -1})
-        .await
-        .map_err(api::internal)?
-    {
-        filter
-            .get_document_mut("_id")
-            .map_err(api::internal)?
-            .insert("$gt", last.get("trip_key").cloned());
-    }
-    let batch = db
+    let filter = job.get_document("filter").map_err(api::internal)?;
+    // A later trip can finish before an earlier one. Resume from the recorded
+    // trip IDs rather than the greatest ID, which may be beyond unfinished work.
+    let pending = db
         .collection::<Document>("trips")
-        .find(filter)
-        .sort(doc! {"_id": 1})
-        .limit(BATCH_SIZE)
-        .await
-        .map_err(api::internal)?
-        .try_collect::<Vec<_>>()
+        .aggregate([
+            doc! {"$match": filter},
+            doc! {"$sort": {"_id": 1}},
+            doc! {"$lookup": {
+                "from": "processing_job_results", "localField": "_id", "foreignField": "trip_key",
+                "pipeline": [{"$match": {"job_id": id}}, {"$project": {"_id": 1}}], "as": "_job_result",
+            }},
+            doc! {"$match": {"_job_result.0": {"$exists": false}}},
+            doc! {"$unset": "_job_result"},
+        ])
         .await
         .map_err(api::internal)?;
-    if batch.is_empty() {
+    let budget = trip_tolls::CallBudget::new(usize::MAX);
+    let mut workers = pending
+        .take_while(|_| futures::future::ready(!budget.is_stopped()))
+        .map(|row| {
+            let (client, url, budget, results) = (&client, &url, &budget, &results);
+            async move {
+                let trip = row.map_err(|error| {
+                    budget.stop();
+                    api::internal(error)
+                })?;
+                let key = trip.get("_id").cloned().ok_or_else(|| {
+                    budget.stop();
+                    api::internal("Trip has no _id")
+                })?;
+                let result_key = doc! {"job_id": id, "trip_key": key};
+                let mut result = trip_tolls::job_trip(db, client, url, &trip, budget).await;
+                result.extend(result_key.clone());
+                results.update_one(result_key, doc! {"$setOnInsert": result})
+                    .upsert(true)
+                    .await
+                    .map_err(|error| {
+                        budget.stop();
+                        api::internal(error)
+                    })?;
+                JOB_CHANGES.send_replace(());
+                Ok::<_, Error>(())
+            }
+        })
+        .buffer_unordered(trip_tolls::worker_count());
+
+    let mut first_error = None;
+    while let Some(result) = workers.next().await {
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    if budget.is_stopped() {
+        jobs.update_one(
+            job_key,
+            doc! {"$set": {"status": "failed", "finished_at": DateTime::now()}},
+        )
+        .await
+        .map_err(api::internal)?;
+        JOB_CHANGES.send_replace(());
+        api::log(
+            "toll_job_stopped",
+            json!({"job_id": id.to_hex(), "reason": "See the failed trip in the result report"}),
+        );
+    } else {
         let failed = results
             .count_documents(doc! {"job_id": id, "status": "failed"})
             .await
@@ -177,44 +229,6 @@ async fn run_batch(db: &Database) -> Result<bool, Error> {
             "toll_job_finished",
             json!({"job_id": id.to_hex(), "status": status, "failed": failed}),
         );
-        return Ok(true);
-    }
-    api::log(
-        "toll_batch_started",
-        json!({"job_id": id.to_hex(), "trips": batch.len()}),
-    );
-    for trip in batch {
-        let key = trip
-            .get("_id")
-            .cloned()
-            .ok_or_else(|| api::internal("Trip has no _id"))?;
-        let result_key = doc! {"job_id": id, "trip_key": key};
-        let mut result = trip_tolls::job_trip(db, &client, &url, &trip).await;
-        let stop = matches!(
-            result.get_str("code").ok(),
-            Some("CONFIGURATION_ERROR" | "RATE_LIMIT" | "DATABASE_ERROR")
-        );
-        result.extend(result_key.clone());
-        results
-            .update_one(result_key, doc! {"$setOnInsert": result})
-            .upsert(true)
-            .await
-            .map_err(api::internal)?;
-        JOB_CHANGES.send_replace(());
-        if stop {
-            jobs.update_one(
-                job_key,
-                doc! {"$set": {"status": "failed", "finished_at": DateTime::now()}},
-            )
-            .await
-            .map_err(api::internal)?;
-            JOB_CHANGES.send_replace(());
-            api::log(
-                "toll_job_stopped",
-                json!({"job_id": id.to_hex(), "reason": "See the failed trip in the result report"}),
-            );
-            return Ok(true);
-        }
     }
     Ok(true)
 }

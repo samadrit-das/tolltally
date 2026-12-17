@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "processors"))
 
 import day3_engine
 from gps_processor import process_gps
-from trip_bridge import tollguru_vehicle_type
+from trip_engine import vehicle_class
 from vehicles_processor import process_vehicles
 
 
@@ -25,7 +25,7 @@ class ProcessorTests(unittest.TestCase):
         self.assertEqual(report["valid_vehicles"][0]["vehicle_id"], vehicle)
         self.assertEqual(report["valid_vehicles"][0]["axle_count"], 5)
         self.assertEqual(report["stats"]["exact_duplicate_rows"], 1)
-        self.assertEqual(tollguru_vehicle_type(report["valid_vehicles"][0], "3AxlesTruck"), "5AxlesTruck")
+        self.assertEqual(vehicle_class(report["valid_vehicles"][0])[1][-1], "5AxlesTruck")
 
     def test_parquet_normalization_and_coordinate_rejection(self):
         rows = [

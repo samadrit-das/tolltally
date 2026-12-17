@@ -139,7 +139,7 @@ pub(crate) fn trip_dates() -> Document {
 }
 
 fn trip_list_projection() -> Document {
-    doc! {"$project": {"_id": 0, "gps_csv": 0, "source_hash": 0, "request_hash": 0, "route": 0, "route_geometry": 0, "toll_config_revision": 0}}
+    doc! {"$project": {"_id": 0, "gps_csv": 0, "source_hash": 0, "request_hash": 0, "pricing_input_hash": 0, "route": 0, "route_geometry": 0, "toll_config_revision": 0}}
 }
 
 pub(crate) fn trip_scope(filter: Document) -> Vec<Document> {
@@ -256,6 +256,7 @@ async fn trip_list(db: Database, filters: Filters) -> Result<Json<Value>, Error>
     let mut items = crate::vehicle_settings::toll_staleness().to_vec();
     items.extend([
         public_trip_fields(),
+        crate::pricing::projection(), crate::pricing::status(),
         doc! {"$lookup": {
             "from": "tolls", "localField": "trip_id", "foreignField": "trip_id",
             "let": {"hash": {"$cond": [{"$eq": ["$status", "completed"]}, "$request_hash", null]}},
@@ -355,13 +356,15 @@ pub async fn trip(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Error> {
     let mut stages = vec![doc! {"$match": {"trip_id": &id, "status": {"$ne": "superseded"}}},
-        trip_dates(), public_trip_fields(), doc! {"$project": {"_id": 0, "source_hash": 0}}];
+        trip_dates(), public_trip_fields(), crate::pricing::projection(), crate::pricing::status(),
+        doc! {"$project": {"_id": 0, "source_hash": 0}}];
     stages.extend(crate::vehicle_settings::toll_staleness());
     let mut trip = aggregate(&db, "trips", stages)
     .await?
     .pop()
     .ok_or_else(|| api::not_found("Trip does not exist"))?;
     trip.remove("toll_config_revision");
+    let input_hash = trip.remove("pricing_input_hash");
     let tolls = if let Some(Bson::String(hash)) = trip.remove("request_hash").filter(|_| trip.get_str("status").ok() == Some("completed")) {
         let mut events = aggregate(
             &db,
@@ -374,12 +377,11 @@ pub async fn trip(
         )
         .await?;
         if events.iter().any(|event| !event.contains_key("payment_rates")) {
-            let cached = db.collection::<Document>("api_responses").find_one(doc! {"trip_id": &id, "request_hash": &hash})
+            let cache_hash = input_hash.as_ref().and_then(Bson::as_str).unwrap_or(&hash);
+            let cached = db.collection::<Document>("api_responses").find_one(doc! {"trip_id": &id, "request_hash": cache_hash})
                 .projection(doc! {"response": 1}).await.map_err(api::internal)?;
             if let Some(body) = cached.as_ref().and_then(|row| row.get_str("response").ok()) {
-                if let Some(range) = crate::trip_tolls::stored_payment_details(&trip, &hash, body, &mut events) {
-                    trip.insert("toll_price_range", range);
-                }
+                crate::trip_tolls::stored_payment_details(&trip, &hash, body, &mut events);
             }
         }
         events
@@ -450,20 +452,30 @@ pub async fn summary(
         doc! {"$match": filter.clone()},
         doc! {"$facet": {
             "counts": [
+                {"$match": {"status": {"$ne": "failed"}}},
                 {"$group": {"_id": "$vehicle_id", "trips": {"$sum": 1}, "tolls": {"$sum": {
                     "$cond": [{"$eq": ["$status", "completed"]}, "$toll_count", 0]}}}},
                 {"$group": {"_id": null, "trips": {"$sum": "$trips"}, "tolls": {"$sum": "$tolls"},
                     "vehicles": {"$sum": 1}}},
             ],
             "totals_by_currency": costs_by(&["currency"]),
+            "pricing_scenarios": crate::pricing::rollup(Bson::Null),
+            "priced_trip_count": [{"$match": {"status": "completed", "toll_cost": {"$type": "number"}}}, {"$count": "trips"}],
+            "incomplete_pricing": [{"$match": {"status": "completed", "pricing_complete": false}}, {"$count": "trips"}],
             "cost_by_vehicle": costs_by(&["vehicle_id", "currency"]),
             "daily_cost_trend": costs_by(&["date", "currency"]),
-            "recent_trips": [{"$sort": {"start_time": -1, "trip_id": -1}}, {"$limit": 10}, trip_list_projection()],
+            "recent_trips": [{"$sort": {"start_time": -1, "trip_id": -1}}, {"$limit": 10},
+                crate::pricing::projection(), crate::pricing::status(), trip_list_projection()],
         }}
     ]).await?.pop().unwrap_or_default();
     let counts = rows(&rollup, "counts");
+    let pricing_scenarios = crate::pricing::totals(rollup.get_array("pricing_scenarios").into_iter().flatten().filter_map(Bson::as_document));
     let breakdown = rows(&rollup, "totals_by_currency");
-    let (cost, currency) = cost(&breakdown);
+    let incomplete_pricing = rows(&rollup, "incomplete_pricing")[0]["trips"].as_u64().unwrap_or_default();
+    let (mut cost, currency) = cost(&breakdown);
+    if incomplete_pricing > 0 && breakdown.as_array().is_some_and(Vec::is_empty) {
+        cost = Value::Null;
+    }
     let mut recent_tolls = vec![doc! {"$match": filter}];
     recent_tolls.extend(canonical_tolls());
     recent_tolls.extend([
@@ -485,9 +497,12 @@ pub async fn summary(
     };
     Ok(Json(json!({
         "total_toll_cost": cost, "currency": currency, "totals_by_currency": breakdown,
+        "pricing_scenarios": pricing_scenarios,
         "total_trips": counts[0]["trips"].as_u64().unwrap_or_default(),
         "total_tolls": counts[0]["tolls"].as_u64().unwrap_or_default(),
         "total_vehicles": total_vehicles,
+        "priced_trip_count": rows(&rollup, "priced_trip_count")[0]["trips"].as_u64().unwrap_or_default(),
+        "incomplete_pricing_trips": incomplete_pricing,
         "cost_by_vehicle": rows(&rollup, "cost_by_vehicle"),
         "daily_cost_trend": rows(&rollup, "daily_cost_trend"),
         "recent_trips": rows(&rollup, "recent_trips"),
@@ -748,6 +763,7 @@ pub async fn export_trips(
             doc! {"$match": {"status": "completed"}},
             trip_dates(),
             doc! {"$match": filters.trip_matches()?},
+            crate::pricing::projection(), crate::pricing::status(),
             doc! {"$sort": {"vehicle_id": 1, "start_time": 1, "trip_id": 1}},
             trip_list_projection(),
         ],
@@ -764,6 +780,17 @@ pub async fn export_trips(
             ("toll_count", "toll_count"),
             ("toll_cost", "toll_cost"),
             ("currency", "currency"),
+            ("priced_vehicle_type", "priced_vehicle_type"),
+            ("pricing_complete", "pricing_complete"),
+            ("pricing_source", "pricing_source"),
+            ("pricing_status", "pricing_status"),
+            ("minimum_toll_cost", "minimum_toll_cost"),
+            ("maximum_toll_cost", "maximum_toll_cost"),
+            ("minimum_with_express", "minimum_with_express"),
+            ("maximum_with_express", "maximum_with_express"),
+            ("comparable_minimum_toll", "comparable_minimum_toll"),
+            ("express_lane_toll", "express_lane_toll"),
+            ("comparable_minimum_with_express", "comparable_minimum_with_express"),
         ],
         documents,
     )

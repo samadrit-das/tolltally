@@ -56,6 +56,24 @@ pub fn configured_class(config: &Document) -> Option<&'static str> {
         .map(|(class, _)| *class)
 }
 
+pub fn pricing_class<'a>(config: &Document, fallback: Option<&'a str>) -> Option<&'a str> {
+    if let Some(class) = configured_class(config) {
+        return Some(class);
+    }
+    let kind = ["vehicle_type", "type", "vehicle_class", "class"].into_iter()
+        .find_map(|key| config.get_str(key).ok()).unwrap_or_default().to_ascii_lowercase();
+    let axle_count = ["axle_count", "axles", "number_of_axles"].into_iter()
+        .find_map(|key| api::number(config.get(key)).or_else(|| config.get_str(key).ok()?.trim().parse().ok()));
+    if kind.contains("truck") || kind.contains("lorry") || fallback.is_some_and(|kind| kind.ends_with("Truck")) {
+        const TRUCKS: [&str; 8] = ["2AxlesTruck", "3AxlesTruck", "4AxlesTruck", "5AxlesTruck",
+            "6AxlesTruck", "7AxlesTruck", "8AxlesTruck", "9AxlesTruck"];
+        if let Some(axles) = axle_count.filter(|count| (2.0..=9.0).contains(count) && count.fract() == 0.0) {
+            return Some(TRUCKS[axles as usize - 2]);
+        }
+    }
+    fallback.filter(|kind| !kind.trim().is_empty())
+}
+
 fn changes(current: &Document, patch: VehiclePatch) -> Result<Document, Error> {
     let mut update = Document::new();
     if patch.vehicle_type.is_some() || patch.axle_count.is_some() {
@@ -168,6 +186,14 @@ pub fn toll_staleness() -> [Document; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_legacy_trip_hint_cannot_downgrade_a_five_axle_truck() {
+        for config in [doc! {"vehicle_type": "5AxlesTruck"}, doc! {"type": "truck", "axles": 5}, doc! {"type": "truck", "axles": "5"}] {
+            assert_eq!(pricing_class(&config, Some("3AxlesTruck")), Some("5AxlesTruck"));
+        }
+        assert_eq!(pricing_class(&doc! {"vehicle_type": "3AxlesTruck"}, Some("5AxlesTruck")), Some("3AxlesTruck"));
+    }
     use serde_json::json;
 
     #[test]

@@ -28,6 +28,7 @@ use crate::day2_routes::DetectTripsResponse;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
     process::Command,
+    task::JoinSet,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -311,6 +312,35 @@ async fn save_batch(
     Ok(())
 }
 
+type BatchWrite = (ImportReport, Result<(), String>);
+
+fn enqueue_batch(
+    workers: &mut JoinSet<BatchWrite>,
+    db: &Database,
+    collection: &'static str,
+    rows: Vec<Document>,
+    report_id: &str,
+) {
+    let db = db.clone();
+    let report_id = report_id.to_owned();
+    workers.spawn(async move {
+        let mut counts = ImportReport { report_id, ..Default::default() };
+        let result = save_batch(&db, collection, rows, &mut counts).await;
+        (counts, result)
+    });
+}
+
+async fn finish_batch(workers: &mut JoinSet<BatchWrite>, report: &mut ImportReport) -> Result<(), String> {
+    let Some(result) = workers.join_next().await else { return Ok(()) };
+    let (counts, result) = result.map_err(|error| format!("MongoDB batch worker failed: {error}"))?;
+    report.batches += counts.batches;
+    report.inserted += counts.inserted;
+    report.updated += counts.updated;
+    report.already_present += counts.already_present;
+    report.write_errors += counts.write_errors;
+    result
+}
+
 fn import_update(record: Document, vehicles: bool) -> Result<Document, String> {
     let id = record
         .get_str("vehicle_id")
@@ -429,7 +459,7 @@ async fn process_file(
     report_id: ObjectId,
     input: &ImportRequest,
     script: &str,
-    collection: &str,
+    collection: &'static str,
     report: &mut ImportReport,
     affected: &mut BTreeSet<String>,
 ) -> Result<(), String> {
@@ -468,120 +498,141 @@ async fn process_file(
     let result_rows = db.collection::<Document>("import_result_rows");
     let mut issues = Vec::with_capacity(limit);
     let mut last_progress = None;
+    let mut writes = JoinSet::new();
+    // GPS preprocessing emits unique normalized identities. Vehicle edits keep their input order.
+    let parallelism = if collection == "gps_points" { api::PROCESSING_WORKERS } else { 1 };
 
     // Read Python output incrementally.
-    while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
-        let raw: Value =
-            serde_json::from_str(&line).map_err(|e| format!("Invalid Python JSONL: {e}"))?;
+    let read_result = async {
+        while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
+            let raw: Value =
+                serde_json::from_str(&line).map_err(|e| format!("Invalid Python JSONL: {e}"))?;
 
-        let message_type = raw.get("type").and_then(Value::as_str).unwrap_or("");
+            let message_type = raw.get("type").and_then(Value::as_str).unwrap_or("");
 
-        match message_type {
-            "record" => {
-                report.processed += 1;
+            match message_type {
+                "record" => {
+                    report.processed += 1;
 
-                let record = raw.get("data").ok_or("Missing record data")?.clone();
+                    let record = raw.get("data").ok_or("Missing record data")?.clone();
 
-                let document = match prepare_record(collection, record) {
-                    Ok(document) => document,
-                    Err(reason) => {
-                        report.rejected += 1;
+                    let document = match prepare_record(collection, record) {
+                        Ok(document) => document,
+                        Err(reason) => {
+                            report.rejected += 1;
+                            result_rows
+                                .insert_one(doc! {"report_id": &report.report_id, "kind": "issue",
+                                "status": "rejected", "reason": reason})
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            continue;
+                        }
+                    };
+
+                    // Additional vehicle filter.
+                    if let Some(id) = &input.vehicle_id {
+                        if document.get_str("vehicle_id").ok() != Some(id.as_str()) {
+                            continue;
+                        }
+                    }
+
+                    if collection == "gps_points" {
+                        affected.insert(
+                            document
+                                .get_str("vehicle_id")
+                                .map_err(|e| e.to_string())?
+                                .to_owned(),
+                        );
+                    }
+                    batch.push(document);
+
+                    if batch.len() >= limit {
+                        enqueue_batch(
+                            &mut writes, db, collection,
+                            std::mem::replace(&mut batch, Vec::with_capacity(limit)),
+                            &report.report_id,
+                        );
+                        if writes.len() == parallelism {
+                            finish_batch(&mut writes, report).await?;
+                        }
+                        if last_progress
+                            .is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(1))
+                        {
+                            save_report(db, report_id, report).await?;
+                            publish_progress(db, report, "saving");
+                            last_progress = Some(Instant::now());
+                        }
+                    }
+                }
+
+                "issue" => {
+                    let mut issue =
+                        mongodb::bson::to_document(&raw["data"]).map_err(|e| e.to_string())?;
+                    issue.insert("report_id", &report.report_id);
+                    issue.insert("kind", "issue");
+                    issues.push(issue);
+                    if issues.len() >= limit {
                         result_rows
-                            .insert_one(doc! {"report_id": &report.report_id, "kind": "issue",
-                            "status": "rejected", "reason": reason})
+                            .insert_many(std::mem::take(&mut issues))
                             .await
                             .map_err(|e| e.to_string())?;
-                        continue;
-                    }
-                };
-
-                // Additional vehicle filter.
-                if let Some(id) = &input.vehicle_id {
-                    if document.get_str("vehicle_id").ok() != Some(id.as_str()) {
-                        continue;
                     }
                 }
+                "report" => {
+                    report.preprocessing_report =
+                        Some(raw.get("data").ok_or("Missing report data")?.clone());
+                    let stats = &report
+                        .preprocessing_report
+                        .as_ref()
+                        .expect("assigned report")["stats"];
+                    let count = |field| stats[field].as_u64().unwrap_or_default() as usize;
+                    report.total_records = count("total_input_rows") + count("total_gps_records");
+                    report.rejected += count("invalid_records")
+                        + count("conflicting_vehicle_records")
+                        + count("invalid_gps_records");
+                    report.duplicates += count("exact_duplicate_rows") + count("exact_duplicates");
 
-                if collection == "gps_points" {
-                    affected.insert(
-                        document
-                            .get_str("vehicle_id")
-                            .map_err(|e| e.to_string())?
-                            .to_owned(),
-                    );
+                    received_report = true;
                 }
-                batch.push(document);
 
-                if batch.len() >= limit {
-                    save_batch(db, collection, std::mem::take(&mut batch), report).await?;
-                    if last_progress
-                        .is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(1))
-                    {
-                        save_report(db, report_id, report).await?;
-                        publish_progress(db, report, "saving");
-                        last_progress = Some(Instant::now());
-                    }
+                _ => {
+                    return Err(format!("Unknown Python message type: {}", message_type));
                 }
-            }
-
-            "issue" => {
-                let mut issue =
-                    mongodb::bson::to_document(&raw["data"]).map_err(|e| e.to_string())?;
-                issue.insert("report_id", &report.report_id);
-                issue.insert("kind", "issue");
-                issues.push(issue);
-                if issues.len() >= limit {
-                    result_rows
-                        .insert_many(std::mem::take(&mut issues))
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-            "report" => {
-                report.preprocessing_report =
-                    Some(raw.get("data").ok_or("Missing report data")?.clone());
-                let stats = &report
-                    .preprocessing_report
-                    .as_ref()
-                    .expect("assigned report")["stats"];
-                let count = |field| stats[field].as_u64().unwrap_or_default() as usize;
-                report.total_records = count("total_input_rows") + count("total_gps_records");
-                report.rejected += count("invalid_records")
-                    + count("conflicting_vehicle_records")
-                    + count("invalid_gps_records");
-                report.duplicates += count("exact_duplicate_rows") + count("exact_duplicates");
-
-                received_report = true;
-            }
-
-            _ => {
-                return Err(format!("Unknown Python message type: {}", message_type));
             }
         }
+
+        let status = child.wait().await.map_err(|e| e.to_string())?;
+
+        if !status.success() {
+            return Err(format!(
+                "Python processor failed ({status}). See the backend log for details."
+            ));
+        }
+
+        if !received_report {
+            return Err("Python preprocessing report missing".into());
+        }
+
+        if !issues.is_empty() {
+            result_rows
+                .insert_many(issues)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        if !batch.is_empty() {
+            enqueue_batch(&mut writes, db, collection, batch, &report.report_id);
+        }
+        Ok::<_, String>(())
     }
+    .await;
 
-    let status = child.wait().await.map_err(|e| e.to_string())?;
-
-    if !status.success() {
-        return Err(format!(
-            "Python processor failed ({status}). See the backend log for details."
-        ));
+    // Confirm every started write before detection runs or a failure report is published.
+    let mut result = read_result;
+    while !writes.is_empty() {
+        let write_result = finish_batch(&mut writes, report).await;
+        result = result.and(write_result);
     }
-
-    if !received_report {
-        return Err("Python preprocessing report missing".into());
-    }
-
-    if !issues.is_empty() {
-        result_rows
-            .insert_many(issues)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    // Save remaining records.
-    save_batch(db, collection, batch, report).await?;
-
-    Ok(())
+    result
 }
 
 // Shared import workflow.
@@ -589,7 +640,7 @@ async fn run_import(
     db: Database,
     input: ImportRequest,
     script: &str,
-    collection: &str,
+    collection: &'static str,
     import_type: &str,
     filename: String,
 ) -> Result<Json<ImportReport>, ApiError> {
@@ -657,8 +708,11 @@ async fn run_import(
                 crate::day2_routes::DetectTripsRequest {
                     vehicles: ids.join(","),
                     date: None,
+                    from: None,
+                    to: None,
                     min_trip_km: None,
                     protected_intervals: vec![],
+                    recover_verified_ticket_segments: false,
                 },
                 |summary, _| {
                     publish_snapshot(&db, &report, "detecting", Some((summary, processed, vehicles.len())));

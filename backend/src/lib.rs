@@ -1,4 +1,5 @@
 mod api;
+mod pricing;
 mod dashboard;
 mod day2_routes;
 mod day3_routes;

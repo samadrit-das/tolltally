@@ -1,6 +1,6 @@
 use crate::api::{self, number as read_number, timestamp as read_timestamp};
 use axum::{extract::State, http::StatusCode, Json};
-use futures::TryStreamExt;
+use futures::{stream::FuturesUnordered, StreamExt, TryStreamExt};
 use mongodb::{
     bson::{doc, Document},
     Database,
@@ -30,38 +30,7 @@ pub struct CalculateResponse {
     pub api_calls: usize,
     pub results: Vec<CalculateResult>,
 }
-use serde_json::Value;
 
-fn price(value: Option<&Value>) -> Option<f64> {
-    let amount = match value? {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.parse::<f64>().ok(),
-        Value::Object(o) => {
-            return price(o.get("value").or_else(|| o.get("amount")));
-        }
-        _ => None,
-    }?;
-
-    if amount.is_finite() && amount >= 0.0 {
-        Some(amount)
-    } else {
-        None
-    }
-}
-
-fn toll_charge(toll: &Value) -> Option<f64> {
-    // Tag-specific fields only. Do not silently mix payment methods.
-    ["tagCost", "tagPriCost"]
-        .iter()
-        .find_map(|key| price(toll.get(*key)))
-}
-
-fn route_charge(route: &Value) -> Option<f64> {
-    let costs = route.get("costs")?;
-
-    price(costs.get("tag"))
-        .or_else(|| price(costs.get("minimumTollCost")))
-}
 fn calculate_gps_distance(csv_text: &str) -> f64 {
     let mut total_km = 0.0;
     let mut previous: Option<(f64, f64)> = None;
@@ -96,7 +65,6 @@ fn calculate_gps_distance(csv_text: &str) -> f64 {
 
     total_km
 }
-// Returns true when a new TollGuru request was made.
 async fn calculate_group(
     db: &Database,
     client: &reqwest::Client,
@@ -105,7 +73,8 @@ async fn calculate_group(
     vehicle_id: &str,
     day: &str,
     csv_text: &str,
-) -> (bool, CalculateResult) {
+    budget: &crate::trip_tolls::CallBudget,
+) -> CalculateResult {
     let mut result = CalculateResult {
         vehicle_id: vehicle_id.to_string(),
         date: day.to_string(),
@@ -126,36 +95,33 @@ async fn calculate_group(
         Ok(Some(vehicle)) => vehicle,
         _ => {
             result.details = "Vehicle configuration not found".to_string();
-            return (false, result);
+            return result;
         }
     };
 
-    // Adapt these field names if vehicles.csv uses a different schema.
-    let vehicle_type = crate::vehicle_settings::configured_class(&vehicle).map(Ok).unwrap_or_else(|| vehicle
-        .get_str("vehicle_type")
-        .or_else(|_| vehicle.get_str("type")));
-
-    let vehicle_type = match vehicle_type {
-        Ok(t) if !t.trim().is_empty() => t,
-        _ => {
+    let fallback = vehicle.get_str("vehicle_type").or_else(|_| vehicle.get_str("type")).ok();
+    let vehicle_type = match crate::vehicle_settings::pricing_class(&vehicle, fallback) {
+        Some(kind) => kind,
+        None => {
             result.details = "Vehicle type missing".to_string();
-            return (false, result);
+            return result;
         }
     };
 
     let revision = vehicle.get_str("toll_config_revision").ok();
     let cache_filter = doc! {"vehicle_id": vehicle_id, "date": day, "gps_hash": &hash,
-        "vehicle_type": vehicle_type, "toll_config_revision": revision};
-    match responses.find_one(cache_filter).await {
+        "vehicle_type": vehicle_type, "toll_config_revision": revision,
+        "request_url": api_url, "map_provider": "osrm"};
+    match responses.find_one(cache_filter.clone()).await {
         Ok(Some(_)) => {
             result.status = "cached".to_string();
             result.details = "Already calculated".to_string();
-            return (false, result);
+            return result;
         }
         Ok(None) => {}
         Err(e) => {
             result.details = format!("Cache lookup failed: {e}");
-            return (false, result);
+            return result;
         }
     }
 
@@ -175,7 +141,12 @@ async fn calculate_group(
             distance_km
         );
 
-        return (false, result);
+        return result;
+    }
+    if let Err(error) = budget.take() {
+        result.status = "deferred".into();
+        result.details = error.message;
+        return result;
     }
     let response = client
         .post(api_url)
@@ -193,7 +164,7 @@ async fn calculate_group(
         Ok(r) => r,
         Err(_) => {
             result.details = "TollGuru request did not complete".into();
-            return (true, result);
+            return result;
         }
     };
 
@@ -203,11 +174,14 @@ async fn calculate_group(
         Ok(text) => text,
         Err(e) => {
             result.details = format!("Cannot read response: {e}");
-            return (true, result);
+            return result;
         }
     };
 
     if !status.is_success() {
+        if status.as_u16() == 429 {
+            budget.stop();
+        }
         result.details = format!(
             "TollGuru HTTP {}: {}",
             status,
@@ -216,32 +190,33 @@ async fn calculate_group(
                 .take(250)
                 .collect::<String>()
         );
-        return (true, result);
+        return result;
     }
 
     // MongoDB has a 16 MB document limit.
     if body.len() > 12_000_000 {
         result.details = "Response too large for one MongoDB document".into();
-        return (true, result);
+        return result;
     }
 
     let response_json: serde_json::Value = match serde_json::from_str(&body) {
         Ok(value) => value,
         Err(e) => {
             result.details = format!("Invalid response JSON: {e}");
-            return (true, result);
+            return result;
         }
     };
+    let legacy_trip = doc! {"trip_id": "legacy", "vehicle_id": vehicle_id, "date": day};
+    if let Err(error) = crate::trip_tolls::normalize(&response_json, &legacy_trip, &hash) {
+        result.details = error.message;
+        return result;
+    }
 
-    let document = doc! {
-        "vehicle_id": vehicle_id,
-        "date": day,
-        "gps_hash": &hash,
-        "vehicle_type": vehicle_type,
-        "toll_config_revision": revision,
+    let mut document = cache_filter;
+    document.extend(doc! {
         "response": body,
         "created_at": mongodb::bson::DateTime::now()
-    };
+    });
 
     match responses.insert_one(document).await {
         Ok(_) => {
@@ -256,7 +231,7 @@ async fn calculate_group(
         }
     }
 
-    (true, result)
+    result
 }
 
 pub async fn calculate_tolls(
@@ -348,18 +323,26 @@ pub async fn calculate_tolls(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let mut results = Vec::new();
-    let mut api_calls = 0;
+    let budget = crate::trip_tolls::CallBudget::new(max_calls);
+    let calculate = |index, vehicle: String, day: String, csv: String| {
+        let (db, client, api_url, api_key, budget) = (&db, &client, &api_url, &api_key, &budget);
+        async move { (index, calculate_group(db, client, api_url, api_key, &vehicle, &day, &csv, budget).await) }
+    };
+    let mut workers = FuturesUnordered::new();
+    let concurrency = crate::trip_tolls::worker_count();
 
     let mut current_vehicle = String::new();
     let mut current_day = String::new();
     let mut csv_text = String::new();
     let mut point_count = 0;
 
-    while let Some(point) = cursor
-        .try_next()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    {
+    let mut cursor_error = None;
+    loop {
+        let point = match cursor.try_next().await {
+            Ok(Some(point)) => point,
+            Ok(None) => break,
+            Err(error) => { cursor_error = Some(api::internal(error)); break; }
+        };
         let vehicle_id = match point.get_str("vehicle_id") {
             Ok(v) => v.to_string(),
             Err(_) => continue,
@@ -396,25 +379,15 @@ pub async fn calculate_tolls(
         // When vehicle/day changes, send the previous group.
         if !current_vehicle.is_empty() && (current_vehicle != vehicle_id || current_day != day) {
             if point_count >= 2 {
-                let (called, result) = calculate_group(
-                    &db,
-                    &client,
-                    &api_url,
-                    &api_key,
-                    &current_vehicle,
-                    &current_day,
-                    &csv_text,
-                )
-                .await;
-
-                if called {
-                    api_calls += 1;
+                workers.push(calculate(results.len() + workers.len(), current_vehicle.clone(), current_day.clone(), std::mem::take(&mut csv_text)));
+                if workers.len() == concurrency {
+                    results.push(workers.next().await.expect("full worker queue"));
                 }
-                results.push(result);
             }
 
-            if api_calls >= max_calls {
-                return Ok(Json(CalculateResponse { api_calls, results }));
+            if budget.remaining() == 0 || budget.is_stopped() {
+                point_count = 0;
+                break;
             }
 
             csv_text.clear();
@@ -438,23 +411,14 @@ pub async fn calculate_tolls(
     }
 
     // Process the final vehicle/day.
-    if point_count >= 2 && api_calls < max_calls {
-        let (called, result) = calculate_group(
-            &db,
-            &client,
-            &api_url,
-            &api_key,
-            &current_vehicle,
-            &current_day,
-            &csv_text,
-        )
-        .await;
-
-        if called {
-            api_calls += 1;
-        }
+    if point_count >= 2 && cursor_error.is_none() {
+        workers.push(calculate(results.len() + workers.len(), current_vehicle, current_day, csv_text));
+    }
+    while let Some(result) = workers.next().await {
         results.push(result);
     }
-
-    Ok(Json(CalculateResponse { api_calls, results }))
+    if let Some(error) = cursor_error { return Err(error); }
+    results.sort_unstable_by_key(|(index, _)| *index);
+    let results = results.into_iter().map(|(_, result)| result).collect();
+    Ok(Json(CalculateResponse { api_calls: max_calls - budget.remaining(), results }))
 }

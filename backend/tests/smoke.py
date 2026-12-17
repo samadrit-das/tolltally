@@ -281,7 +281,8 @@ def exercise(base, files, database, container, debug, migrate, sample_dir=None, 
     if migrate:
         migrate()
         assert mongo(container, database, "print(testDb.gps_points.countDocuments({timestamp_utc: {$type: 'date'}}));") == "28"
-    assert post("/api/import/gps", {"file_path": str(gps)})["inserted"] == 0
+    parallel_import = post("/api/import/gps", {"file_path": str(gps), "batch_size": 1})
+    assert (parallel_import["inserted"], parallel_import["already_present"], parallel_import["batches"]) == (0, 28, 28), parallel_import
     print("PASS vehicle and Parquet ingestion, path and content validation, duplicates, and MongoDB indexes")
 
     selection = {"vehicles": FIRST, "date": DAY}
@@ -397,7 +398,7 @@ def exercise(base, files, database, container, debug, migrate, sample_dir=None, 
 
     assert post("/api/import/gps", {"file_path": str(revised)})["trips_saved"] == 1
     request(f"/tolls/{old_toll_id}", status=404)
-    assert mongo(container, database, f'print(testDb.tolls.countDocuments({{trip_id: "{trip_id}"}}));') == "0"
+    assert mongo(container, database, f'print(testDb.tolls.countDocuments({{trip_id: "{trip_id}"}}));') == "3"
     MockTollGuru.mode = "zero"
     assert post("/api/tolls/process", selection)["results"][0]["toll_count"] == 0
     assert get(f"/trips/{trip_id}")["toll_cost"] == 0.0

@@ -20,7 +20,6 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 
 from trip_engine import Point, clean_points, split_vehicle, point_csv, utc, iso, km, vehicle_class
-from trip_bridge import tollguru_vehicle_type
 
 
 class InsufficientGps(ValueError):
@@ -361,8 +360,7 @@ def analyze(payload, sender=None):
     if len(clean) < 2:
         raise InsufficientGps('Fewer than 2 usable points after cleaning')
     date = clean[0].timestamp.strftime('%Y-%m-%d')
-    vclass, (_, _, _, _, default_type) = vehicle_class(config)
-    tollguru_type = tollguru_vehicle_type(config, default_type)
+    vclass, (_, _, _, _, tollguru_type) = vehicle_class(config)
     api_url = os.getenv('TOLLGURU_API_URL')
     api_key = os.getenv('TOLLGURU_API_KEY', '')
     if not api_key and sender is None:

@@ -274,6 +274,7 @@ impl Pricing<'_> {
             self.kind,
             &mut self.remaining,
             self.vehicle,
+            None,
         )
         .await
         .map_err(|error| {
@@ -358,11 +359,25 @@ struct SavedTrip {
     events: Vec<Document>,
 }
 
+fn response_for_window(body: &Value, visits: &[Visit], whole_route: bool) -> Value {
+    let mut body = body.clone();
+    let route = body["route"].as_object_mut().expect("validated route");
+    route.insert("tolls".into(), json!(visits.iter().map(|visit| &visit.event).collect::<Vec<_>>()));
+    route.insert("hasTolls".into(), json!(!visits.is_empty()));
+    route.remove("polyline");
+    route.remove("geometry");
+    if !whole_route {
+        route.remove("costs");
+        route.remove("hasExpressTolls");
+    }
+    body
+}
+
 fn save_fields(
     price: &Pricing<'_>,
     points: &[Point],
     visits: &[Visit],
-    body: Option<&Value>,
+    body: Option<(&Value, bool)>,
     status: &str,
     note: Option<&str>,
     bookmarked: bool,
@@ -388,22 +403,12 @@ fn save_fields(
     if let Some(note) = note {
         document.insert("ticket_split_note", note);
     }
-    if let Some(body) = body {
-        let mut body = body.clone();
-        body["route"]["tolls"] = json!(visits.iter().map(|visit| &visit.event).collect::<Vec<_>>());
-        body["route"]["hasTolls"] = json!(!visits.is_empty());
-        // A published prefix can be shorter than the provider's matched route.
-        body["route"]
-            .as_object_mut()
-            .expect("validated route")
-            .remove("polyline");
-        body["route"]
-            .as_object_mut()
-            .expect("validated route")
-            .remove("geometry");
+    if let Some((body, whole_route)) = body {
+        let body = response_for_window(body, visits, whole_route);
         let hash = api::fingerprint(&[
             &id,
-            &body["route"]["tolls"].to_string(),
+            &body["route"].to_string(),
+            "payment-methods-v3",
             price.kind,
             price
                 .config
@@ -697,13 +702,20 @@ async fn run(
                     .into_iter()
                     .filter(|visit| visit.exit.is_some_and(|exit| exit < cut))
                     .collect();
+                let (pricing, status, note) = if prefix.is_empty() {
+                    reviews += 1;
+                    (None, "needs_review", Some("The upstream route did not price this prefix independently"))
+                } else {
+                    committed += 1;
+                    (Some((&body, false)), "complete", None)
+                };
                 saved.push(save_fields(
                     price,
                     &window[..cut],
                     &prefix,
-                    Some(&body),
-                    "complete",
-                    None,
+                    pricing,
+                    status,
+                    note,
                     bookmark,
                 )?);
             }
@@ -725,7 +737,6 @@ async fn run(
                 .get_str("trip_id")
                 .map_err(api::internal)?
                 .to_owned();
-            committed += saved.len();
             saved.push(pending);
             write_window(
                 price.db,
@@ -742,7 +753,7 @@ async fn run(
                 price,
                 &window,
                 &visits,
-                Some(&body),
+                Some((&body, true)),
                 "complete",
                 None,
                 bookmark,
@@ -765,6 +776,19 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_ticket_window_can_only_use_the_selected_event_prices() {
+        let event = json!({"tagCost": 8.0});
+        let visits = [Visit { event: event.clone(), entry: 0, exit: Some(0), ticket: false }];
+        let body = json!({"summary":{"currency":"USD"},"route":{"tolls":[event,{"tagCost":30}],
+            "geometry":{"type":"LineString"},"costs":{"tag":50,"minimumTollCost":40}}});
+        let partial = response_for_window(&body, &visits, false);
+        let normalized = tolls::normalize(&partial, &doc! {"trip_id":"prefix"}, "test").unwrap();
+        assert_eq!(normalized.totals.get_f64("toll_cost"), Ok(8.0));
+        assert_eq!(normalized.totals["comparable_minimum_toll"], Bson::Null);
+        assert!(partial["route"].get("geometry").is_none());
+    }
 
     #[test]
     fn repeated_ticket_visits_to_the_same_road_match_in_order() {
@@ -830,7 +854,7 @@ pub async fn process(
         .await
         .map_err(api::internal)?
         .ok_or_else(|| api::not_found("Vehicle does not exist"))?;
-    let kind = crate::vehicle_settings::configured_class(&config)
+    let kind = crate::vehicle_settings::pricing_class(&config, None)
         .ok_or_else(|| api::bad("Vehicle needs a supported TollGuru class"))?;
     let (client, url) = tolls::client()?;
     let mut session = db.client().start_session().await.map_err(api::internal)?;
