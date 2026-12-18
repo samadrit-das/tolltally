@@ -2,7 +2,7 @@
 """TollTally Day 2: GPS -> vehicle-specific journeys -> TollGuru CSVs.
 
 No network calls unless --send is specified. MongoDB is read-only.
-Uses only Python stdlib for processing; pymongo for --mongo-uri, requests for --send.
+Uses only Python stdlib for processing and sending; pymongo for --mongo-uri.
 """
 from __future__ import annotations
 
@@ -15,11 +15,16 @@ import math
 import os
 import re
 import statistics
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_API_URL = (
     "https://3di52e4ncxkzhe4ojblouuwxgi0mhpgr.lambda-url.ap-south-1.on.aws/"
@@ -45,6 +50,7 @@ class Point:
     latitude: float
     longitude: float
     timestamp: datetime
+    submicrosecond_ns: int = 0
 
 
 @dataclass(frozen=True)
@@ -59,20 +65,60 @@ class Stop:
     confidence: str = "observed_stationary_cluster"
 
 
-def utc(value: Any) -> datetime:
+def utc(value: Any, local_zone=timezone.utc) -> datetime:
     if isinstance(value, datetime):
         dt = value
-    elif isinstance(value, (int, float)):
-        dt = datetime.fromtimestamp(value, tz=timezone.utc)
+    elif isinstance(value, (int, float)) or re.fullmatch(r"-?\d{10,16}", str(value).strip()):
+        epoch = float(value)
+        dt = datetime.fromtimestamp(epoch / 1000 if abs(epoch) >= 100_000_000_000 else epoch, tz=timezone.utc)
     else:
         dt = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=local_zone)
     return dt.astimezone(timezone.utc)
 
 
+def record_time(record: dict) -> datetime:
+    canonical = record.get("timestamp_exact") or record.get("timestamp_utc") or field(
+        record, "timestamp_exact", "timestamp_utc"
+    )
+    if canonical is not None:
+        return utc(canonical)
+    value = record.get("timestamp") or field(record, "timestamp", "time", "recorded_at")
+    if isinstance(value, datetime) and value.tzinfo is not None:
+        return value.astimezone(timezone.utc)
+    if isinstance(value, str) and value.endswith(("Z", "+00:00")):
+        return utc(value)
+    zone = field(record, "time_zone", "timezone", "tz")
+    if not zone:
+        return utc(value)
+    try:
+        # Explicit offsets identify the instant even when an IANA zone is supplied.
+        dt = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return utc(value)
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc)
+    local = ZoneInfo(str(zone))
+    valid = {utc(candidate) for fold in (0, 1)
+             if (candidate := dt.replace(tzinfo=local, fold=fold)).astimezone(timezone.utc)
+             .astimezone(local).replace(tzinfo=None) == dt}
+    if len(valid) != 1:
+        raise ValueError("Ambiguous or nonexistent local GPS time requires a UTC offset")
+    return valid.pop()
+
+
 def iso(dt: datetime) -> str:
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return utc(dt).isoformat(timespec="microseconds" if dt.microsecond else "seconds").replace("+00:00", "Z")
+
+
+def point_time(point: Point) -> str:
+    value = iso(point.timestamp)
+    if point.submicrosecond_ns:
+        if "." not in value:
+            value = value[:-1] + ".000000Z"
+        return f"{value[:-1]}{point.submicrosecond_ns:03d}Z"
+    return value
 
 
 def km(a: Point, b: Point) -> float:
@@ -85,6 +131,10 @@ def km(a: Point, b: Point) -> float:
 
 
 def field(record: dict, *names: str) -> Any:
+    for name in names:
+        value = record.get(name)
+        if value is not None and str(value).strip():
+            return value
     norm = {str(k).lower().replace("_", "").replace(" ", ""): v
             for k, v in record.items()}
     for name in names:
@@ -127,56 +177,62 @@ def vehicle_class(config: dict) -> tuple[str, tuple]:
 
 def clean_points(raw: list[dict], vehicle_id: str, max_kmh: float = 160.0) -> tuple[list[Point], dict]:
     stats = Counter()
-    parsed: list[Point] = []
-    previous_input_time: datetime | None = None
+    parsed = []
+    previous = None
     for item in raw:
         try:
             if str(field(item, "vehicle_id", "vehicleid") or vehicle_id) != vehicle_id:
                 continue
             lat = float(field(item, "latitude", "lat"))
             lon = float(field(item, "longitude", "lon", "lng"))
-            t = utc(field(item, "timestamp", "time", "recorded_at"))
-            if not math.isfinite(lat) or not math.isfinite(lon) or not (-90 <= lat <= 90 and -180 <= lon <= 180) or lat == 0 or lon == 0:
+            t = record_time(item)
+            source = item.get("timestamp_exact") or item.get("timestamp_utc") or item.get("timestamp")
+            fraction = re.search(r"\d{2}:\d{2}:\d{2}[.,]\d{6}(\d{1,3})", source) if isinstance(source, str) and "." in source[10:] else None
+            submicrosecond_ns = int(fraction[1].ljust(3, "0")) if fraction else 0
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
                 stats["invalid_coordinates"] += 1
                 continue
-        except (ValueError, TypeError, OverflowError):
+        except (ValueError, TypeError, OverflowError, OSError, ZoneInfoNotFoundError):
             stats["invalid_records"] += 1
             continue
-        if previous_input_time is not None and t < previous_input_time:
-            stats["out_of_order_dropped"] += 1
-            continue
-        previous_input_time = t
-        parsed.append(Point(vehicle_id, lat, lon, t))
+        instant = (t, submicrosecond_ns)
+        if previous is not None and instant < previous:
+            stats["out_of_order_sorted"] += 1
+        previous = instant
+        parsed.append(Point(vehicle_id, lat, lon, t, submicrosecond_ns))
 
-    # MongoDB is queried in timestamp order; CSV input must already be chronological.
-    unique = []
-    seen = set()
-    for p in parsed:
-        key = (p.timestamp, p.latitude, p.longitude)
-        if key in seen:
+    parsed.sort(key=lambda point: (point.timestamp, point.submicrosecond_ns, point.latitude, point.longitude))
+    clean = []
+    previous = None
+    for point in parsed:
+        if point == previous:
             stats["exact_duplicates"] += 1
             continue
-        if unique and p.timestamp == unique[-1].timestamp:
+        if previous is not None and (point.timestamp, point.submicrosecond_ns) == (
+            previous.timestamp, previous.submicrosecond_ns
+        ):
             stats["same_time_conflicts"] += 1
-            continue
-        seen.add(key)
-        unique.append(p)
-
-    # Remove isolated spike A -> B -> C, where A/C are near and both legs impossible.
-    # Never delete an endpoint or silently bridge a long interval.
-    i = 1
-    while i < len(unique) - 1:
-        a, b, c = unique[i-1], unique[i], unique[i+1]
-        left_h = (b.timestamp - a.timestamp).total_seconds() / 3600
-        right_h = (c.timestamp - b.timestamp).total_seconds() / 3600
-        if 0 < left_h <= 0.25 and 0 < right_h <= 0.25:
-            ab, bc, ac = km(a, b), km(b, c), km(a, c)
-            if ab / left_h > max_kmh and bc / right_h > max_kmh and ac <= 0.1:
-                unique.pop(i)
+        previous = point
+        while len(clean) >= 2:
+            a, b = clean[-2:]
+            out_h = (b.timestamp - a.timestamp).total_seconds() / 3600
+            back_h = (point.timestamp - b.timestamp).total_seconds() / 3600
+            if not (out_h > 0 and 0 < back_h <= 0.25):
+                break
+            outward, returning = km(a, b), km(b, point)
+            if returning <= max_kmh * back_h or km(a, point) > 0.1:
+                break
+            if outward > max_kmh * out_h:
+                if out_h > 0.25:
+                    break
                 stats["isolated_spikes"] += 1
-                continue
-        i += 1
-    return unique, dict(stats)
+            elif outward >= 0.1:
+                stats["boomerangs"] += 1
+            else:
+                break
+            clean.pop()
+        clean.append(point)
+    return clean, dict(stats)
 
 
 def detect_stops(points: list[Point], cruise_kmh: float, stop_radius_m: float = 60.0,
@@ -204,6 +260,8 @@ def detect_stops(points: list[Point], cruise_kmh: float, stop_radius_m: float = 
         a, b = points[idx], points[idx+1]
         seconds = (b.timestamp - a.timestamp).total_seconds()
         dist = km(a, b)
+        if seconds <= 0:
+            continue
         implied_speed = dist / (seconds / 3600)
         confidence = ("discontinuous_gps_trace" if dist >= 5 and implied_speed > 160 else
                       "likely_stop" if dist * 1000 <= stop_radius_m else "ambiguous_gps_silence")
@@ -232,11 +290,14 @@ def otsu_threshold(values: list[float], default: float, lower: float, upper: flo
         return default, "class_default_insufficient_stops"
     values = sorted(math.log(max(v, 0.01)) for v in values)
     best_score, best_split = -1.0, -1
+    total = math.fsum(values)
+    left_sum = math.fsum(values[:2])
     for idx in range(3, len(values)-3):
-        if values[idx] == values[idx-1]:
+        left_sum += values[idx - 1]
+        if values[idx] == values[idx - 1]:
             continue
-        left, right = values[:idx], values[idx:]
-        score = (len(left) * len(right) / len(values)**2) * (statistics.mean(right) - statistics.mean(left))**2
+        right_count = len(values) - idx
+        score = (idx * right_count / len(values)**2) * ((total - left_sum) / right_count - left_sum / idx)**2
         if score > best_score:
             best_score, best_split = score, idx
     if best_split < 0:
@@ -280,93 +341,186 @@ def load_protected(path: str | None) -> dict[str, list[tuple[datetime, datetime]
 def split_vehicle(points: list[Point], vehicle_id: str, config: dict,
                   protected: list[tuple[datetime, datetime]],
                   min_trip_km: float = 1.0, min_trip_points: int = 3,
-                  recover_verified_ticket_segments: bool = False) -> dict:
+                  recover_verified_ticket_segments: bool = False, *,
+                  bridge_guard=None, length_stop_allowed=None) -> dict:
+    # The legacy recovery flag remains accepted. Fragment recovery now applies to every trip.
     cls, (default, low, high, cruise, tollguru_type) = vehicle_class(config)
     stops, warnings = detect_stops(points, cruise)
-    threshold, threshold_source = otsu_threshold([s.minutes for s in stops if s.kind != "discontinuity"], default, low, high)
-
-    # One boundary per index. Prevent stops splitting inside a ticket road where
-    # a known entry/exit protected interval is supplied.
-    boundaries: dict[int, Stop] = {}
-    protected_skips = 0
+    threshold, threshold_source = otsu_threshold(
+        [stop.minutes for stop in stops if stop.kind != "discontinuity"], default, low, high
+    )
+    boundaries = {}
+    length_stops = {}
+    decisions = {}
+    protected_indexes = set()
     for stop in stops:
-        discontinuity = stop.kind == "discontinuity"
-        if (not discontinuity and stop.minutes < threshold) or not (0 < stop.split_index < len(points)):
+        idx = stop.split_index
+        if not 0 < idx < len(points):
             continue
-        boundary_time = points[stop.split_index].timestamp
-        if not discontinuity and any(start <= boundary_time <= end for start, end in protected):
-            protected_skips += 1
+        before, after = points[idx - 1].timestamp, points[idx].timestamp
+        known_ticket = any(start <= after and before <= end for start, end in protected)
+        if known_ticket:
+            protected_indexes.add(idx)
+            decisions[idx] = "known_ticket_interval"
             continue
-        previous = boundaries.get(stop.split_index)
-        if previous is None or discontinuity or (previous.kind != "discontinuity" and stop.minutes > previous.minutes):
-            boundaries[stop.split_index] = stop
-
-    # A silent gap and a stationary cluster can describe the same single stop.
-    # Coalesce neighbouring boundary candidates to avoid creating one-point trips.
-    merged: dict[int, Stop] = {}
-    for idx in sorted(boundaries):
-        if merged:
-            prev_idx = next(reversed(merged))
-            nearby = (idx - prev_idx <= 3 and
-                      (points[idx].timestamp - points[prev_idx].timestamp).total_seconds() <= 120)
-            if nearby and boundaries[idx].kind != "discontinuity":
-                # Keep the earliest boundary, normally the silent-gap boundary.
+        if stop.kind != "discontinuity":
+            length_stops[idx] = stop
+            if stop.minutes < threshold:
                 continue
-        merged[idx] = boundaries[idx]
-    boundaries = merged
+        previous = boundaries.get(idx)
+        if previous is None or stop.kind == "discontinuity" or (
+            previous.kind != "discontinuity" and stop.minutes > previous.minutes
+        ):
+            boundaries[idx] = stop
 
-    starts = [0] + sorted(boundaries)
-    ends = sorted(boundaries) + [len(points)]
-    trips = []
-    discarded = []
-    for start_idx, end_idx in zip(starts, ends):
-        section = points[start_idx:end_idx]
-        if not section:
-            continue
-        distance = cleaned_distance_km(section)
-        reason = None
-        if len(section) < min_trip_points:
-            reason = "too_few_points"
-        elif distance < min_trip_km:
-            reason = "under_minimum_movement"
-        verified_tickets = [
-            {"start": iso(start), "end": iso(end)} for start, end in protected
-            if section[0].timestamp <= start < end <= section[-1].timestamp
-        ]
-        recovered = bool(reason and recover_verified_ticket_segments and verified_tickets and len(section) >= 2 and distance >= 0.1)
-        # Robust idempotent ID: same vehicle & start time -> same ID on rerun.
-        # Hash suffix avoids collisions if vehicle IDs contain punctuation.
-        first = section[0].timestamp
-        safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", vehicle_id)
-        digest = hashlib.sha256(f"{vehicle_id}|{iso(first)}".encode()).hexdigest()[:10]
-        trip_id = f"{safe_id}_{first.strftime('%Y%m%dT%H%M%SZ')}_{digest}"
-        info = {"trip_id": trip_id, "vehicle_id": vehicle_id,
-                "vehicle_class": cls, "tollguru_type": tollguru_type,
-                "start": iso(first), "end": iso(section[-1].timestamp),
-                "gps_points": len(section), "distance_km": round(distance, 3),
-                "boundary_before": asdict(boundaries[start_idx]) if start_idx in boundaries else None,
-                "points": section}
-        if reason and not recovered:
-            info["reason"] = reason
-            info["context"] = {
-                "previous_observation": iso(points[start_idx - 1].timestamp) if start_idx else None,
-                "next_observation": iso(points[end_idx].timestamp) if end_idx < len(points) else None,
-                "boundary_after": asdict(boundaries[end_idx]) if end_idx in boundaries else None,
-                "verified_ticket_intervals": verified_tickets,
-            }
-            discarded.append(info)
+    cuts = []
+    for idx in sorted(boundaries):
+        nearby = cuts and idx - cuts[-1] <= 3 and (
+            points[idx].timestamp - points[cuts[-1]].timestamp
+        ).total_seconds() <= 120
+        if nearby and boundaries[idx].kind != "discontinuity":
+            decisions[idx] = "same_stop"
         else:
-            if recovered:
-                info["recovered_from"] = reason
-                info["verified_ticket_intervals"] = verified_tickets
-            trips.append(info)
+            cuts.append(idx)
+            decisions[idx] = "split"
 
-    return {"vehicle_id": vehicle_id, "class": cls, "tollguru_type": tollguru_type,
-            "threshold_minutes": round(threshold, 2), "threshold_source": threshold_source,
-            "total_clean_points": len(points), "stop_count": len(stops),
-            "protected_splits_avoided": protected_skips,
-            "stops": [asdict(s) for s in stops], "warnings": warnings,
-            "trips": trips, "skipped": discarded}
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", vehicle_id)
+
+    def info(start, end):
+        section = points[start:end]
+        first = section[0].timestamp
+        start_time = point_time(section[0])
+        digest = hashlib.sha256(f"{vehicle_id}|{start_time}".encode()).hexdigest()[:10]
+        return {
+            "trip_id": f"{safe_id}_{first.strftime('%Y%m%dT%H%M%SZ')}_{digest}",
+            "vehicle_id": vehicle_id, "vehicle_class": cls, "tollguru_type": tollguru_type,
+            "start": start_time, "end": point_time(section[-1]), "gps_points": len(section),
+            "distance_km": round(cleaned_distance_km(section), 3),
+            "boundary_before": asdict(boundaries.get(start) or length_stops[start])
+            if start in boundaries or start in length_stops else None,
+            "points": section,
+        }
+
+    def fragment_reason(start, end, minimum_points, minimum_km):
+        if end - start < minimum_points:
+            return "too_few_points"
+        if cleaned_distance_km(points[start:end]) < minimum_km:
+            return "under_minimum_movement"
+        return None
+
+    def summary(trip):
+        return {key: value for key, value in trip.items() if key != "points"}
+
+    edges = [0, *cuts, len(points)] if points else []
+    sections = list(zip(edges, edges[1:]))
+    recovered = []
+    unpriceable = []
+    absorbed = []
+    pos = 0
+    while pos < len(sections):
+        start, end = sections[pos]
+        reason = fragment_reason(start, end, min_trip_points, min_trip_km)
+        if not reason:
+            absorbed.append((start, end))
+        else:
+            record = dict(summary(info(start, end)), reason=reason)
+            if absorbed and points[start].timestamp - points[absorbed[-1][1] - 1].timestamp <= timedelta(hours=6):
+                prior, _ = absorbed[-1]
+                absorbed[-1] = (prior, end)
+                decisions[start] = "fragment_merged_previous"
+                recovered.append(dict(record, decision=decisions[start]))
+            elif pos + 1 < len(sections):
+                _, following = sections[pos + 1]
+                sections[pos + 1] = (start, following)
+                decisions[end] = "fragment_merged_next"
+                recovered.append(dict(record, decision=decisions[end]))
+            elif not fragment_reason(start, end, 2, 0.1):
+                absorbed.append((start, end))
+                recovered.append(dict(record, decision="kept_short_trip"))
+            else:
+                unpriceable.append(dict(record, status="unpriceable",
+                                        reason=fragment_reason(start, end, 2, 0.1)))
+        pos += 1
+
+    merged = []
+    merged_boundaries = []
+    confirmed_tickets = list(protected)
+    bridge_calls = 0
+    for start, end in absorbed:
+        if merged:
+            left, middle = merged[-1]
+            gap = points[start].timestamp - points[middle - 1].timestamp
+            if gap <= timedelta(minutes=30):
+                decision, calls, tickets = ("awaiting_pricing", 0, [])
+                if bridge_guard is not None:
+                    decision, calls, tickets = bridge_guard(info(left, middle), info(start, end))
+                bridge_calls += calls
+                decisions[start] = decision
+                if decision == "ticket_bridge_merged":
+                    merged_boundaries.append({
+                        "at": iso(points[start].timestamp), "protected": True,
+                        "kept_trip_id": info(left, middle)["trip_id"],
+                        "superseded_trip_id": info(start, end)["trip_id"],
+                        "tickets": [{"entry": iso(entry), "exit": iso(exit)} for entry, exit in tickets],
+                    })
+                    confirmed_tickets.extend(tickets)
+                    protected_indexes.add(start)
+                    merged[-1] = (left, end)
+                    continue
+            else:
+                decisions[start] = "gap_over_30_minutes"
+        merged.append((start, end))
+
+    trips = []
+    limit = timedelta(hours=24)
+    length_indexes = sorted(
+        idx for idx in length_stops
+        if not any(start <= points[idx].timestamp and points[idx - 1].timestamp <= end
+                   for start, end in confirmed_tickets)
+    )
+    for start, end in merged:
+        while points[end - 1].timestamp - points[start].timestamp > limit:
+            candidates = [
+                idx for idx in length_indexes[bisect_right(length_indexes, start):bisect_right(length_indexes, end - 1)]
+                if idx not in protected_indexes
+                and (length_stop_allowed is None or length_stop_allowed(points[idx].timestamp))
+                and idx - start >= 2 and end - idx >= 2
+            ]
+            before_limit = [idx for idx in candidates if points[idx - 1].timestamp - points[start].timestamp <= limit]
+            after_limit = candidates[len(before_limit):]
+            cut = next((idx for idx in [*reversed(before_limit), *after_limit]
+                        if not fragment_reason(start, idx, 2, 0.1)
+                        and not fragment_reason(idx, end, 2, 0.1)), None)
+            if cut is None:
+                break
+            trip = info(start, cut)
+            trips.append(trip)
+            decisions[cut] = "length_split"
+            start = cut
+        trips.append(info(start, end))
+
+    stop_times = [points[idx].timestamp for idx in length_indexes if idx not in protected_indexes]
+    for trip in trips:
+        first, last = trip["points"][0].timestamp, trip["points"][-1].timestamp
+        trip["length_stops"] = [iso(time) for time in
+                                stop_times[bisect_right(stop_times, first):bisect_right(stop_times, last)]]
+        if last - first > limit:
+            warnings.append({"type": "no_safe_stop_within_24_hours", "trip_id": trip["trip_id"]})
+    boundary_decisions = [
+        {"before": iso(points[idx - 1].timestamp), "after": iso(points[idx].timestamp),
+         "protected": idx in protected_indexes, "decision": decision}
+        for idx, decision in sorted(decisions.items())
+    ]
+    return {
+        "vehicle_id": vehicle_id, "class": cls, "tollguru_type": tollguru_type,
+        "threshold_minutes": round(threshold, 2), "threshold_source": threshold_source,
+        "total_clean_points": len(points), "stop_count": len(stops),
+        "protected_splits_avoided": len(protected_indexes),
+        "stops": [asdict(stop) for stop in stops], "warnings": warnings, "trips": trips,
+        "skipped": unpriceable, "unpriceable_fragments": unpriceable,
+        "recovered_fragments": recovered, "merged_boundaries": merged_boundaries,
+        "bridge_calls": bridge_calls, "boundary_decisions": boundary_decisions,
+    }
 
 
 def point_csv(points: list[Point]) -> str:
@@ -374,7 +528,7 @@ def point_csv(points: list[Point]) -> str:
     w = csv.writer(f, lineterminator="\n")
     w.writerow(["latitude", "longitude", "timestamp"])
     for p in points:
-        w.writerow([f"{p.latitude:.7f}", f"{p.longitude:.7f}", iso(p.timestamp)])
+        w.writerow([f"{p.latitude:.7f}", f"{p.longitude:.7f}", point_time(p)])
     return f.getvalue()
 
 
@@ -396,27 +550,200 @@ def mongo_records(uri: str, db_name: str, vehicle_id: str, date: str | None):
     vehicle = db.vehicles.find_one(f, {"_id": 0})
     client.close()
     if date:
-        records = [r for r in records if (lambda t: t.strftime("%Y-%m-%d") == date)(utc(field(r, "timestamp")))]
+        records = [r for r in records if record_time(r).date().isoformat() == date]
     return records, vehicle
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def send_tollguru(csv_body: str, vehicle_type: str, vehicle_name: str, url: str,
                   api_key: str) -> dict:
+    endpoint = urlsplit(url)
+    params = parse_qsl(endpoint.query, keep_blank_values=True)
+    params.extend({"mapProvider": "osrm", "isAsync": "false",
+                   "vehicle": json.dumps({"type": vehicle_type}), "vehicleName": vehicle_name}.items())
+    endpoint = urlunsplit(endpoint._replace(query=urlencode(params)))
+    request = Request(endpoint, data=csv_body.encode("utf-8"),
+                      headers={"Content-Type": "text/csv", "x-api-key": api_key}, method="POST")
     try:
-        import requests
-    except ImportError as e:
-        raise SystemExit("Install requests: python -m pip install requests") from e
-    response = requests.post(url,
-        params={"mapProvider": "osrm", "isAsync": "false",
-                "vehicle": json.dumps({"type": vehicle_type}), "vehicleName": vehicle_name},
-        headers={"Content-Type": "text/csv", "x-api-key": api_key},
-        data=csv_body.encode("utf-8"), timeout=120)
+        response = build_opener(NoRedirect()).open(request, timeout=120)
+    except HTTPError as error:
+        response = error
+    with response:
+        status = response.status
+        contents = response.read(12_000_001)
+    if len(contents) > 12_000_000:
+        return {"http_status": status, "ok": False, "response": {"body": "Response exceeds the cache size limit"}}
     try:
-        data = response.json()
-    except ValueError:
-        data = {"body": response.text[:2000]}
-    return {"http_status": response.status_code, "ok": response.ok,
-            "response": data}
+        data = json.loads(contents)
+    except (ValueError, UnicodeError):
+        data = {"body": contents[:2000].decode("utf-8", errors="replace")}
+    return {"http_status": status, "ok": 200 <= status < 300, "response": data}
+
+
+def request_hash(parts):
+    digest = hashlib.sha256()
+    for part in parts:
+        data = part.encode()
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def bridge_side(points, reverse=False):
+    ordered = points[::-1] if reverse else points
+    count, distance = 1, 0
+    for before, after in zip(ordered, ordered[1:]):
+        distance += km(before, after)
+        if distance > 100 or abs(after.timestamp - ordered[0].timestamp) > timedelta(minutes=90):
+            break
+        count += 1
+    return points[-count:] if reverse else points[:count]
+
+
+def toll_events(response):
+    if not response or not response.get("ok"):
+        return None
+    body = response.get("response")
+    if not isinstance(body, dict) or str(body.get("status", "ok")).lower() != "ok":
+        return None
+    route = body.get("route")
+    if not isinstance(route, dict):
+        return None
+    tolls = route.get("tolls")
+    if tolls is None and route.get("hasTolls") is False:
+        return []
+    if not isinstance(tolls, list) or any(not isinstance(event, dict) for event in tolls):
+        return None
+    if isinstance(route.get("hasTolls"), bool) and route["hasTolls"] != bool(tolls):
+        return None
+    return tolls
+
+
+def ticket(event):
+    kind = str(field(event, "type", "tollType", "collectionType") or "").lower()
+    return "ticket" in kind or "closed" in kind or any(
+        isinstance(event.get(key), dict) for key in ("entry", "exit", "start", "end")
+    )
+
+
+def ticket_endpoint(event, points, entry):
+    side = "entry" if entry else "exit"
+    endpoint = event.get(side) or event.get("start" if entry else "end") or {}
+    if not isinstance(endpoint, dict):
+        return None
+    arrival = endpoint.get("arrival")
+    when = (field(endpoint, "timestamp_formatted", "timestamp", "time", "arrivalTime")
+            or (arrival.get("time") if isinstance(arrival, dict) else None)
+            or field(event, side + "Time", side + "Timestamp"))
+    try:
+        time = utc(when) if when is not None else None
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+    if time is not None and not points[0].timestamp <= time <= points[-1].timestamp:
+        return None
+    lat, lon = field(endpoint, "lat", "latitude"), field(endpoint, "lng", "lon", "longitude")
+    place = endpoint.get("point")
+    if isinstance(place, dict):
+        geometry = place.get("geometry")
+        coords = geometry.get("coordinates") if isinstance(geometry, dict) else None
+        if isinstance(coords, list) and len(coords) >= 2:
+            lon, lat = coords[:2]
+    try:
+        position = Point("", float(lat), float(lon), points[0].timestamp)
+    except (ValueError, TypeError, OverflowError):
+        position = None
+    if time is None and position is None:
+        return None
+    candidates = []
+    for point in points:
+        distance = km(position, point) if position is not None else 0
+        offset = abs((point.timestamp - time).total_seconds()) if time is not None else 0
+        if distance <= 1 and offset <= 900:
+            candidates.append((distance + offset / 60, point.timestamp))
+    return min(candidates)[1] if candidates else None
+
+
+class TollGuruRun:
+    def __init__(self, args, output, config):
+        self.args = args
+        self.output = output
+        self.revision = field(config, "toll_config_revision")
+        self.remaining = args.max_calls
+
+    def cached(self, csv_body, vehicle_type, trip_id):
+        inputs = [csv_body, vehicle_type, self.args.api_url, "osrm", "isAsync=false"]
+        if self.revision:
+            inputs.append(str(self.revision))
+        key = request_hash(inputs)
+        legacy = hashlib.sha256(("|".join(inputs[:4])).encode()).hexdigest()
+        path = self.output / "provider-cache" / f"{key}.json"
+        paths = [path, self.output / f"{trip_id}.response.json"]
+        for candidate in paths:
+            try:
+                existing = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if toll_events(existing) is not None and (
+                existing.get("request_hash") == key
+                or (not self.revision and existing.get("request_hash") == legacy)
+            ):
+                return key, path, existing
+        return key, path, None
+
+    def price(self, csv_body, vehicle_type, trip_id):
+        key, path, existing = self.cached(csv_body, vehicle_type, trip_id)
+        if existing is not None:
+            return existing, 0
+        if not self.args.send or self.remaining == 0:
+            return None, 0
+        if self.remaining is not None:
+            self.remaining -= 1
+        try:
+            response = send_tollguru(csv_body, vehicle_type, trip_id, self.args.api_url, self.args.api_key)
+        except OSError:
+            return None, 1
+        response["request_hash"] = key
+        if toll_events(response) is not None:
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(json.dumps(response, indent=2), encoding="utf-8")
+        if response.get("http_status") in (401, 403, 429):
+            self.remaining = 0
+        return response, 1
+
+    def boundary(self, a, b):
+        def clear(trip, left):
+            _, _, cached = self.cached(point_csv(trip["points"]), trip["tollguru_type"], trip["trip_id"])
+            events = toll_events(cached)
+            if not events:
+                # A toll-free response does not identify either side of a ticket boundary.
+                return False
+            edge = events[-1] if left else events[0]
+            return not ticket(edge) or (
+                ticket_endpoint(edge, trip["points"], left) is not None
+                and ticket_endpoint(edge, trip["points"], not left) is not None
+            )
+
+        if clear(a, True) and clear(b, False):
+            return "prefilter_clear", 0, []
+        left, right = bridge_side(a["points"], reverse=True), bridge_side(b["points"])
+        reply, calls = self.price(point_csv(left + right), a["tollguru_type"], a["trip_id"])
+        events = toll_events(reply)
+        if events is None:
+            return "bridge_deferred", calls, []
+        intervals = []
+        for event in events:
+            if not ticket(event):
+                continue
+            entry, exit = ticket_endpoint(event, left, True), ticket_endpoint(event, right, False)
+            if entry is not None and exit is not None and entry < exit and (
+                ticket_endpoint(event, right, True) is None and ticket_endpoint(event, left, False) is None
+            ):
+                intervals.append((entry, exit))
+        return ("ticket_bridge_merged" if intervals else "no_crossing_ticket"), calls, intervals
 
 
 def main():
@@ -432,11 +759,14 @@ def main():
     ap.add_argument("--output", default="results/day2_trips")
     ap.add_argument("--min-trip-km", type=float, default=1.0)
     ap.add_argument("--send", action="store_true", help="Actually send valid trips to TollGuru")
+    ap.add_argument("--max-calls", type=int, help="Maximum combined bridge and trip requests")
     ap.add_argument("--api-url", default=os.getenv("TOLLGURU_API_URL", DEFAULT_API_URL))
     ap.add_argument("--api-key", default=os.getenv("TOLLGURU_API_KEY"))
     args = ap.parse_args()
     if args.min_trip_km < 0:
         ap.error("--min-trip-km must not be negative")
+    if args.max_calls is not None and args.max_calls < 0:
+        ap.error("--max-calls must not be negative")
     if args.date:
         datetime.strptime(args.date, "%Y-%m-%d")
     if args.send and not args.api_key:
@@ -444,11 +774,9 @@ def main():
 
     config = None
     if args.mongo_uri:
-        raw, config = mongo_records(args.mongo_uri, args.db, args.vehicle_id, args.date)
+        raw, config = mongo_records(args.mongo_uri, args.db, args.vehicle_id, None)
     else:
         raw = csv_records(Path(args.gps_csv))
-        if args.date:
-            raw = [r for r in raw if iso(utc(field(r, "timestamp")))[:10] == args.date]
     if args.vehicles_csv:
         configs = csv_records(Path(args.vehicles_csv))
         config = next((r for r in configs if str(field(r, "vehicle_id", "vehicleid")) == args.vehicle_id), None)
@@ -456,11 +784,21 @@ def main():
         ap.error("Vehicle configuration missing. Provide --vehicles-csv or a MongoDB vehicles record")
 
     points, cleaning = clean_points(raw, args.vehicle_id)
-    result = split_vehicle(points, args.vehicle_id, config,
-                           load_protected(args.protected_intervals).get(args.vehicle_id, []),
-                           min_trip_km=args.min_trip_km)
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=True)
+    pricing = TollGuruRun(args, out, config)
+
+    def in_scope(trip):
+        return not args.date or trip["start"][:10] <= args.date <= trip["end"][:10]
+
+    def guard(left, right):
+        if in_scope(left) or in_scope(right):
+            return pricing.boundary(left, right)
+        return "outside_report_date", 0, []
+
+    result = split_vehicle(points, args.vehicle_id, config,
+                           load_protected(args.protected_intervals).get(args.vehicle_id, []),
+                           min_trip_km=args.min_trip_km, bridge_guard=guard)
     manifest = {"vehicle_id": args.vehicle_id, "cleaning": cleaning,
                 "class": result["class"], "tollguru_type": result["tollguru_type"],
                 "threshold_minutes": result["threshold_minutes"],
@@ -468,35 +806,28 @@ def main():
                 "stop_count": result["stop_count"],
                 "protected_splits_avoided": result["protected_splits_avoided"],
                 "warnings": result["warnings"], "trips": [], "skipped": []}
+    manifest.update({key: result[key] for key in (
+        "merged_boundaries", "recovered_fragments", "unpriceable_fragments",
+        "bridge_calls", "boundary_decisions",
+    )})
     for skipped in result["skipped"]:
         manifest["skipped"].append({k: v for k, v in skipped.items() if k != "points"})
     for trip in result["trips"]:
+        if not in_scope(trip):
+            continue
         body = point_csv(trip["points"])
         csv_file = out / f"{trip['trip_id']}.csv"
         csv_file.write_text(body, encoding="utf-8")
         metadata = {k: v for k, v in trip.items() if k != "points"}
         metadata["csv_file"] = str(csv_file)
-        if args.send:
+        response, calls = pricing.price(body, trip["tollguru_type"], trip["trip_id"])
+        if response is not None:
             response_file = out / f"{trip['trip_id']}.response.json"
-            # Cache only successful existing responses.
-            existing = None
-            if response_file.exists():
-                try:
-                    existing = json.loads(response_file.read_text(encoding="utf-8"))
-                except ValueError:
-                    pass
-            request_hash = hashlib.sha256(
-                (body + "|" + trip["tollguru_type"] + "|" + args.api_url + "|osrm").encode()
-            ).hexdigest()
-            if existing and existing.get("ok") and existing.get("request_hash") == request_hash:
-                metadata["tollguru"] = {"cached": True, "http_status": existing["http_status"]}
-            else:
-                response = send_tollguru(body, trip["tollguru_type"], trip["trip_id"],
-                                         args.api_url, args.api_key)
-                response["request_hash"] = request_hash
-                response_file.write_text(json.dumps(response, indent=2), encoding="utf-8")
-                metadata["tollguru"] = {"cached": False, "http_status": response["http_status"],
-                                       "ok": response["ok"]}
+            response_file.write_text(json.dumps(response, indent=2), encoding="utf-8")
+            metadata["tollguru"] = {"cached": calls == 0, "http_status": response["http_status"],
+                                   "ok": response["ok"]}
+        elif args.send:
+            metadata["tollguru"] = {"status": "deferred"}
         manifest["trips"].append(metadata)
     manifest_file = out / f"{re.sub(r'[^A-Za-z0-9_-]', '_', args.vehicle_id)}_manifest.json"
     manifest_file.write_text(json.dumps(manifest, indent=2, default=str), encoding="utf-8")

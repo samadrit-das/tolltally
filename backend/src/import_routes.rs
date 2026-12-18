@@ -499,8 +499,6 @@ async fn process_file(
     let mut issues = Vec::with_capacity(limit);
     let mut last_progress = None;
     let mut writes = JoinSet::new();
-    // GPS preprocessing emits unique normalized identities. Vehicle edits keep their input order.
-    let parallelism = if collection == "gps_points" { api::PROCESSING_WORKERS } else { 1 };
 
     // Read Python output incrementally.
     let read_result = async {
@@ -552,9 +550,7 @@ async fn process_file(
                             std::mem::replace(&mut batch, Vec::with_capacity(limit)),
                             &report.report_id,
                         );
-                        if writes.len() == parallelism {
-                            finish_batch(&mut writes, report).await?;
-                        }
+                        finish_batch(&mut writes, report).await?;
                         if last_progress
                             .is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(1))
                         {
@@ -714,6 +710,7 @@ async fn run_import(
                     protected_intervals: vec![],
                     recover_verified_ticket_segments: false,
                 },
+                1,
                 |summary, _| {
                     publish_snapshot(&db, &report, "detecting", Some((summary, processed, vehicles.len())));
                 },

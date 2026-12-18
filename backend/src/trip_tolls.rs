@@ -45,7 +45,7 @@ pub(crate) fn worker_count() -> usize {
     std::env::var("TOLLTALLY_TOLL_WORKERS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(api::PROCESSING_WORKERS)
+        .unwrap_or(2)
         .clamp(1, 16)
 }
 
@@ -621,7 +621,13 @@ pub(crate) async fn request(
     unreachable!("Request loop always returns")
 }
 
-async fn process_trip(
+pub(crate) fn pricing_hash(csv: &str, vehicle: &str, url: &str, revision: Option<&str>) -> String {
+    let mut inputs = vec![csv, vehicle, url, "osrm", "isAsync=false"];
+    inputs.extend(revision);
+    api::fingerprint(&inputs)
+}
+
+pub(crate) async fn process_trip(
     db: &Database,
     client: &reqwest::Client,
     url: &str,
@@ -659,11 +665,7 @@ async fn process_trip(
     let vehicle = crate::vehicle_settings::pricing_class(&config, trip.get_str("tollguru_type").ok())
         .ok_or_else(|| invalid("Trip has no TollGuru vehicle type"))?;
     let revision = config.get_str("toll_config_revision").ok();
-    let mut inputs = vec![csv, vehicle, url, "osrm", "isAsync=false"];
-    if let Some(revision) = revision {
-        inputs.push(revision);
-    }
-    let hash = api::fingerprint(&inputs);
+    let hash = pricing_hash(csv, vehicle, url, revision);
     let key = doc! {"trip_id": id, "request_hash": &hash};
     let cached = responses
         .find_one(key.clone())
@@ -872,6 +874,7 @@ pub(crate) async fn job_trip(
             if let Ok(Some(saved)) = db
                 .collection::<Document>("trips")
                 .find_one(doc! {"trip_id": id})
+                .projection(doc! {"toll_cost": 1, "currency": 1, "cost_by_currency": 1, "_id": 0})
                 .await
             {
                 for field in ["toll_cost", "currency", "cost_by_currency"] {
@@ -914,13 +917,14 @@ async fn process_request(db: Database, filter: Document, max: usize) -> Result<J
         )
     })?;
     let (client, url) = client()?;
+    let budget = CallBudget::new(max);
+    crate::ticket_splitting::guard_boundaries(&db, &client, &url, &filter, &budget).await?;
     let trips = db.collection::<Document>("trips");
     let cursor = trips
         .find(filter)
         .sort(doc! {"start_time": 1, "trip_id": 1})
         .await
         .map_err(api::internal)?;
-    let budget = CallBudget::new(max);
     let mut workers = cursor
         .take_while(|_| futures::future::ready(!budget.is_stopped()))
         .enumerate()

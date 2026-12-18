@@ -48,6 +48,7 @@ pub struct VehicleDetectionResult {
     pub threshold_minutes: Option<f64>,
     pub trip_ids: Vec<String>,
     pub skipped_segments: Vec<Value>,
+    pub manifest: Value,
     pub details: String,
 }
 
@@ -124,7 +125,8 @@ pub async fn detect_trips(
     tokio::spawn(async move {
         let _processing = processing;
         let id = bson::oid::ObjectId::new().to_hex();
-        let result = detect(&db, request, |summary, total| {
+        // Each worker loads a vehicle's complete GPS history and runs a Python process.
+        let result = detect(&db, request, 1, |summary, total| {
             crate::import_routes::publish_recalculation(&db, &id, summary, total);
         }).await;
         crate::import_routes::clear_progress();
@@ -137,6 +139,7 @@ pub async fn detect_trips(
 pub(crate) async fn detect(
     db: &Database,
     request: DetectTripsRequest,
+    concurrency: usize,
     mut progress: impl FnMut(&DetectTripsResponse, usize),
 ) -> Result<Json<DetectTripsResponse>, api::Error> {
     let all_vehicles = request.vehicles.trim().eq_ignore_ascii_case("all");
@@ -220,7 +223,7 @@ pub(crate) async fn detect(
             let request = &request;
             async move { (index, detect_vehicle(db, request, vehicle_id, scope, minimum).await) }
         })
-        .buffer_unordered(api::PROCESSING_WORKERS);
+        .buffer_unordered(concurrency);
     let mut order = Vec::with_capacity(total);
     let mut first_error = None;
     progress(&summary, total);
@@ -272,6 +275,7 @@ async fn detect_vehicle(
         threshold_minutes: None,
         trip_ids: vec![],
         skipped_segments: vec![],
+        manifest: Value::Null,
         details: String::new(),
     };
     let config = match vehicle_collection
@@ -292,7 +296,7 @@ async fn detect_vehicle(
     let mut points: Vec<(DateTime<Utc>, Value)> = Vec::new();
     // Use the same input and learned stop threshold for overlapping requests.
     let cursor = gps_collection.find(doc! { "vehicle_id": &vehicle_id })
-        .projection(doc! {"_id": 0, "timestamp": 1, "latitude": 1, "longitude": 1})
+        .projection(doc! {"_id": 0, "timestamp_exact": 1, "timestamp_utc": 1, "timestamp": 1, "latitude": 1, "longitude": 1})
         .await;
     let mut cursor = match cursor {
         Ok(c) => c,
@@ -305,7 +309,8 @@ async fn detect_vehicle(
     loop {
         match cursor.try_next().await {
             Ok(Some(record)) => {
-                let Some(ts) = record.get("timestamp").and_then(read_timestamp) else {
+                let Some(ts) = ["timestamp_exact", "timestamp_utc", "timestamp"].into_iter()
+                    .find_map(|key| record.get(key).and_then(read_timestamp)) else {
                     continue;
                 };
                 let Some(lat) = read_number(record.get("latitude")) else {
@@ -330,9 +335,9 @@ async fn detect_vehicle(
         vehicle_result.details = format!("Mongo cursor failed: {error}");
         return Ok(vehicle_result);
     }
-    if points.len() < 2 {
+    if points.is_empty() {
         vehicle_result.status = "no_data".into();
-        vehicle_result.details = "Fewer than two GPS points".into();
+        vehicle_result.details = "No GPS points".into();
         return Ok(vehicle_result);
     }
 
@@ -359,20 +364,60 @@ async fn detect_vehicle(
     if let Some(map) = config_json.as_object_mut() {
         map.remove("_id");
     }
-    let intervals: Vec<ProtectedInterval> = request
+    let manifests = db.collection::<Document>("trip_split_manifests");
+    let manifest_key = doc! {"_id": &vehicle_id};
+    let previous_manifest = manifests.find_one(manifest_key.clone()).await.map_err(api::internal)?;
+    let mut intervals: Vec<ProtectedInterval> = request
         .protected_intervals
         .iter()
         .filter(|p| p.vehicle_id == vehicle_id)
         .cloned()
         .collect();
-    let payload = json!({
+    if let Some(prior) = previous_manifest.as_ref() {
+        intervals.extend(prior.get_array("merged_boundaries").into_iter().flatten().filter_map(|row| {
+            let row = row.as_document()?;
+            Some(ProtectedInterval {
+                vehicle_id: vehicle_id.clone(),
+                start: row.get_str("entry").ok()?.into(),
+                end: row.get_str("exit").ok()?.into(),
+            })
+        }));
+    }
+    let mut event_pipeline = vec![doc! {"$match": {"vehicle_id": &vehicle_id}}];
+    event_pipeline.extend(crate::dashboard::canonical_tolls());
+    event_pipeline.push(doc! {"$project": {"toll_type": 1, "timestamp": 1, "entry_time": 1, "exit_time": 1}});
+    let events: Vec<Document> = db.collection::<Document>("tolls").aggregate(event_pipeline)
+        .await.map_err(api::internal)?.try_collect().await.map_err(api::internal)?;
+    let mut toll_events = Vec::new();
+    for event in events {
+        let instant = |key| event.get(key).and_then(read_timestamp);
+        if event.get_str("toll_type") == Ok("ticket") {
+            let entry = instant("entry_time");
+            let exit = instant("exit_time");
+            if let Some(entry) = entry {
+                toll_events.push(json!({"time": entry.to_rfc3339(), "ticket_entry": true}));
+                if let Some(exit) = exit.filter(|exit| *exit > entry) {
+                    intervals.push(ProtectedInterval {
+                        vehicle_id: vehicle_id.clone(), start: entry.to_rfc3339(), end: exit.to_rfc3339(),
+                    });
+                }
+            }
+            if let Some(exit) = exit {
+                toll_events.push(json!({"time": exit.to_rfc3339(), "ticket_entry": false}));
+            }
+        } else if let Some(time) = instant("timestamp") {
+            toll_events.push(json!({"time": time.to_rfc3339(), "ticket_entry": false}));
+        }
+    }
+    let mut payload = json!({
         "vehicle_id": &vehicle_id,
+        "toll_events": toll_events,
         "vehicle_config": config_json,
-        "points": points,
         "min_trip_km": minimum,
             "recover_verified_ticket_segments": request.recover_verified_ticket_segments,
         "protected_intervals": intervals,
     });
+    payload["points"] = Value::Array(points);
     let snapshot = api::fingerprint(&[&payload["points"].to_string()]);
     let input = serde_json::to_vec(&payload)
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -448,6 +493,10 @@ async fn detect_vehicle(
     };
     vehicle_result.threshold_minutes =
         detected.get("threshold_minutes").and_then(Value::as_f64);
+    vehicle_result.manifest = detected["manifest"].clone();
+    manifests.update_one(manifest_key, doc! {"$set": {
+        "splitter": bson::to_bson(&vehicle_result.manifest).map_err(api::internal)?,
+    }}).upsert(true).await.map_err(api::internal)?;
 
     let documents = trips
         .iter()
@@ -655,7 +704,7 @@ fn prepare_trip(
     Ok((trip_id.into(), document))
 }
 
-async fn save_trip(
+pub(crate) async fn save_trip(
     db: &Database,
     trip_id: &str,
     mut stored: Document,

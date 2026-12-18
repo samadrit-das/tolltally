@@ -1,4 +1,7 @@
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from io import StringIO
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -39,6 +42,28 @@ class ProcessorTests(unittest.TestCase):
         self.assertEqual(report["stats"]["invalid_gps_records"], 1)
         self.assertEqual(report["stats"]["exact_duplicates"], 1)
         self.assertIn("04:30:00", str(report["valid_points"][0]["timestamp"]))
+
+    def test_gps_jsonl_streams_sorted_points_and_keeps_full_issue_counts(self):
+        later = {"vehicle_id": "0001", "latitude": 41.6, "longitude": -87.7, "timestamp": "2026-12-02T10:15:00Z"}
+        earlier = {**later, "timestamp": "2026-12-02T10:00:00Z"}
+        tied = {**earlier, "latitude": 41.5}
+        zero = {**earlier, "latitude": 0.0}
+        rows = [later, earlier, tied, zero, zero, *([earlier] * 102)]
+        with tempfile.TemporaryDirectory() as temporary, redirect_stdout(StringIO()) as output:
+            path = Path(temporary) / "gps.parquet"
+            pq.write_table(pa.Table.from_pylist(rows), path, row_group_size=2)
+            process_gps(path, jsonl=True)
+            messages = [json.loads(line) for line in output.getvalue().splitlines()]
+
+        self.assertEqual([item["data"]["source_row"] for item in messages if item["type"] == "record"], [2, 3, 1])
+        self.assertEqual(sum(item["type"] == "issue" for item in messages), 105)
+        report = messages[-1]["data"]
+        self.assertEqual(report["stats"]["exact_duplicates"], 103)
+        self.assertEqual(report["stats"]["invalid_gps_records"], 1)
+        self.assertEqual(report["stats"]["out_of_order_records"], 1)
+        self.assertEqual(report["warning_count"], 1)
+        self.assertEqual(len(report["issues"]["duplicates"]), 100)
+        self.assertTrue(report["issue_samples_truncated"]["duplicates"])
 
     def test_ticket_pairs_preserve_occurrences_and_unknown_entry(self):
         ticket = {"type": "ticketSystem2", "start": {"road": "A", "arrival": {"time": "2026-12-02T10:00:00Z"}},

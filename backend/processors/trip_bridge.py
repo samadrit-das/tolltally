@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """JSON stdin/stdout bridge. Rust owns MongoDB; Python only detects trips."""
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 import json
 import sys
-from trip_engine import clean_points, split_vehicle, point_csv, utc
+from trip_engine import clean_points, split_vehicle, point_csv, record_time, utc
 
 
 def main():
@@ -15,10 +15,25 @@ def main():
         (utc(row['start']), utc(row['end']))
         for row in payload.get('protected_intervals', [])
     ]
+    events = {}
+    for event in payload.get('toll_events', []):
+        time = utc(event['time'])
+        events[time] = events.get(time, False) or event['ticket_entry']
+    event_times = sorted(events)
+
+    def length_stop_allowed(time):
+        index = bisect_left(event_times, time)
+        candidates = event_times[max(0, index - 1):index + 1]
+        if not candidates:
+            return True
+        nearest = min(candidates, key=lambda candidate: (abs(candidate - time), not events[candidate]))
+        return not events[nearest]
+
     points, cleaning = clean_points(raw, vehicle_id)
     result = split_vehicle(points, vehicle_id, config, protected,
                            min_trip_km=float(payload.get('min_trip_km', 1.0)),
-                           recover_verified_ticket_segments=payload.get('recover_verified_ticket_segments') is True)
+                           recover_verified_ticket_segments=payload.get('recover_verified_ticket_segments') is True,
+                           length_stop_allowed=length_stop_allowed)
     trips = []
     # Attribute cleaning issues to the trip whose time window contains the raw point.
     starts = [utc(trip['start']) for trip in result['trips']]
@@ -26,14 +41,16 @@ def main():
     raw_by_trip = [[] for _ in starts]
     for row in raw:
         try:
-            instant = utc(row['timestamp'])
-        except (ValueError, TypeError, KeyError):
+            instant = record_time(row)
+        except (ValueError, TypeError, LookupError, OverflowError, OSError):
             continue
         index = bisect_right(starts, instant) - 1
         if index >= 0 and instant <= ends[index]:
             raw_by_trip[index].append(row)
     gap_counts = [0] * len(starts)
     for warning in result['warnings']:
+        if warning['type'] != 'gps_gap':
+            continue
         index = bisect_right(starts, utc(warning['start'])) - 1
         if index >= 0 and utc(warning['end']) <= ends[index]:
             gap_counts[index] += 1
@@ -61,6 +78,10 @@ def main():
         'trip_count': len(trips),
         'trips': trips,
         'skipped': skipped,
+        'manifest': {key: result[key] for key in (
+            'merged_boundaries', 'recovered_fragments', 'unpriceable_fragments',
+            'bridge_calls', 'boundary_decisions',
+        )},
     }
     print(json.dumps(output, separators=(',', ':'), default=str))
 

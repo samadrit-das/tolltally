@@ -231,7 +231,14 @@ export const httpApi: TollTallyAPI = {
       readSummary(scope), readTrips(scope), readTolls(scope), readVehicles(scope),
     ]);
     const active = vehicles.filter((vehicle) => !scope.from && !scope.to || vehicle.trip_count > 0);
+    const minimumToll = summary.pricing_scenarios?.minimum_toll_cost;
+    const minimumCosts = displayCosts(minimumToll?.totals_by_currency ?? []);
+    const gpsTollTotalUsd = minimumCosts.length === 1 && minimumCosts[0].currency === 'USD'
+      ? minimumCosts[0].cost
+      : minimumCosts.length === 0 && minimumToll?.unknown_trips === 0 ? 0 : null;
     return {
+      tollTrips: trips.filter((trip) => trip.status === 'completed' && (trip.toll_count ?? 0) > 0).length,
+      gpsTollTotalUsd,
       totalVehicles: summary.total_vehicles,
       activeVehicles: active.every((vehicle) => vehicle.active !== undefined) ? active.filter((vehicle) => vehicle.active).length : null,
       totalTrips: summary.total_trips, totalTolls: summary.total_tolls, totalTollExpense: summary.total_toll_cost,

@@ -231,6 +231,8 @@ export interface TollSummary {
 export interface FleetSummary {
   pricingScenarios?: PricingScenarios;
   incompletePricingTrips?: number;
+  tollTrips: number;
+  gpsTollTotalUsd: number | null;
   totalVehicles: number;
   activeVehicles: number | null;
   totalTrips: number;

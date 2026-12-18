@@ -36,10 +36,12 @@ pub fn start(db: Database) {
     }
     tokio::spawn(async move {
         let mut changes = JOB_CHANGES.subscribe();
+        let mut retry_delay = Duration::from_secs(2);
         loop {
             match run_job(&db).await {
-                Ok(true) => continue,
+                Ok(true) => retry_delay = Duration::from_secs(2),
                 Ok(false) => {
+                    retry_delay = Duration::from_secs(2);
                     tokio::select! {
                         _ = changes.changed() => {},
                         _ = tokio::time::sleep(Duration::from_secs(2)) => {},
@@ -47,7 +49,8 @@ pub fn start(db: Database) {
                 }
                 Err((_, error)) => {
                     api::log("toll_worker_error", json!({"reason": error}));
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
                 }
             }
         }
@@ -102,6 +105,9 @@ pub async fn create(
 }
 
 async fn run_job(db: &Database) -> Result<bool, Error> {
+    let Ok(_processing) = api::PROCESSING.try_lock() else {
+        return Ok(false);
+    };
     let jobs = db.collection::<Document>("processing_jobs");
     let results = db.collection::<Document>("processing_job_results");
     let Some(job) = jobs
@@ -112,7 +118,6 @@ async fn run_job(db: &Database) -> Result<bool, Error> {
     else {
         return Ok(false);
     };
-    let _processing = api::PROCESSING.lock().await;
     let id = job.get_object_id("_id").map_err(api::internal)?;
     let job_key = doc! {"_id": id};
     if job.get_str("status").ok() == Some("queued") {
@@ -126,6 +131,12 @@ async fn run_job(db: &Database) -> Result<bool, Error> {
     }
     let (client, url) = trip_tolls::client()?;
     let filter = job.get_document("filter").map_err(api::internal)?;
+    let budget = trip_tolls::CallBudget::new(usize::MAX);
+    crate::ticket_splitting::guard_boundaries(db, &client, &url, filter, &budget).await?;
+    let active_total = db.collection::<Document>("trips").count_documents(filter.clone())
+        .await.map_err(api::internal)? as i64;
+    jobs.update_one(job_key.clone(), doc! {"$set": {"total": active_total}})
+        .await.map_err(api::internal)?;
     // A later trip can finish before an earlier one. Resume from the recorded
     // trip IDs rather than the greatest ID, which may be beyond unfinished work.
     let pending = db
@@ -142,7 +153,6 @@ async fn run_job(db: &Database) -> Result<bool, Error> {
         ])
         .await
         .map_err(api::internal)?;
-    let budget = trip_tolls::CallBudget::new(usize::MAX);
     let mut workers = pending
         .take_while(|_| futures::future::ready(!budget.is_stopped()))
         .map(|row| {
@@ -202,7 +212,7 @@ async fn run_job(db: &Database) -> Result<bool, Error> {
             .count_documents(doc! {"job_id": id})
             .await
             .map_err(api::internal)? as i64;
-        let unprocessed = (job.get_i64("total").unwrap_or_default() - processed).max(0);
+        let unprocessed = (active_total - processed).max(0);
         let status = if failed > 0 || unprocessed > 0 {
             "completed_with_errors"
         } else {

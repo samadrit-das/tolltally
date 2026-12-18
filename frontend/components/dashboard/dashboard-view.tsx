@@ -1,6 +1,5 @@
 'use client';
 
-import { AlertTriangle, Gauge, Receipt, Route, Truck, Wallet } from 'lucide-react';
 import { useState } from 'react';
 import { CountBarChart } from '@/components/charts/count-bar-chart';
 import { ExpenseDonut } from '@/components/charts/expense-donut';
@@ -8,8 +7,7 @@ import { HorizontalBarChart } from '@/components/charts/horizontal-bar-chart';
 import { TollTrendChart } from '@/components/charts/toll-trend-chart';
 import { TollActivityMap } from '@/components/maps/toll-activity-map';
 import { DataState } from '@/components/shared/data-state';
-import { EmptyState, KpiCard, PageHeader, SectionCard } from '@/components/shared/ui-kit';
-import { DISPLAY_SCENARIOS, scenarioValue } from '@/components/shared/toll-price-scenarios';
+import { EmptyState, PageHeader, SectionCard } from '@/components/shared/ui-kit';
 import { Button } from '@/components/ui/button';
 import {
   useExpenseDistribution,
@@ -20,14 +18,13 @@ import {
   useVehicleRanking,
 } from '@/hooks/use-tolltally';
 import { formatCurrency, formatShortDateKey } from '@/lib/format';
-import { isHttpMode } from '@/services/api';
 import { groupBy } from '@/services/http-analytics';
-import type { TrendGranularity } from '@/types';
+import type { FleetSummary, TrendGranularity } from '@/types';
 import { DashboardActivityGrid } from './dashboard-widgets';
 
 const { format: formatCount } = new Intl.NumberFormat('en-US', {
   notation: 'compact',
-  maximumFractionDigits: 1,
+  maximumFractionDigits: 2,
 });
 
 const GRANULARITIES: Array<{ value: TrendGranularity; label: string }> = [
@@ -53,19 +50,7 @@ export function DashboardView() {
       />
 
       <DataState data={summary.data} error={summary.error} onRetry={() => void summary.mutate()} rows={2} loadingLabel="Loading fleet metrics">
-        {(fleet) => (
-          <section aria-label="Key metrics" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
-            {DISPLAY_SCENARIOS.map(([field, label]) => {
-              const price = fleet.pricingScenarios?.[field];
-              return <KpiCard key={field} label={label} value={scenarioValue(price, true)} hint={price?.unknown_trips ? `${formatCount(price.unknown_trips)} trips with no reported price` : undefined} icon={Wallet} tone="blue" wrapValue />;
-            })}
-            <KpiCard label="Trips" value={formatCount(fleet.totalTrips)} hint={`${formatCount(fleet.flaggedTrips)} ${isHttpMode ? 'failed' : 'flagged'}`} icon={Route} tone="mint" />
-            <KpiCard label={fleet.activeVehicles === null ? "Vehicles" : "Active vehicles"} value={fleet.activeVehicles === null ? formatCount(fleet.totalVehicles) : `${formatCount(fleet.activeVehicles)} of ${formatCount(fleet.totalVehicles)}`} icon={Truck} tone="lavender" />
-            <KpiCard label="Tolls calculated" value={formatCount(fleet.totalTolls)} icon={Receipt} tone="peach" />
-            {/* <KpiCard label="Average selected charge per trip" value={formatCurrency(fleet.averageTollPerTrip, fleet.currency)} icon={Gauge} tone="yellow" />
-            <KpiCard label="High-cost tolls" value={formatCount(fleet.highCostTolls)} hint={isHttpMode ? "$25 USD or more" : undefined} icon={AlertTriangle} tone="pink" /> */}
-          </section>
-        )}
+        {(fleet) => <FleetMetrics fleet={fleet} />}
       </DataState>
 
       <div className="grid gap-6 xl:grid-cols-3">
@@ -148,6 +133,29 @@ export function DashboardView() {
 
       <DashboardActivityGrid />
     </div>
+  );
+}
+
+function FleetMetrics({ fleet }: { fleet: FleetSummary }) {
+  const metrics = [
+    ['Vehicles', formatCount(fleet.totalVehicles)],
+    ['Total Tolls', formatCount(fleet.totalTolls)],
+    ['High Tolls', formatCount(fleet.highCostTolls)],
+    ['Toll Trips', formatCount(fleet.tollTrips)],
+    ['Total Tolls from GPS', formatCurrency(fleet.gpsTollTotalUsd, 'USD', undefined, { compact: true })],
+  ];
+
+  return (
+    <section aria-label="Key metrics" className="rounded-2xl border bg-card px-5 py-5 text-card-foreground">
+      <dl className="grid divide-y divide-border sm:grid-cols-5 sm:divide-x sm:divide-y-0">
+        {metrics.map(([label, value]) => (
+          <div key={label} className="flex min-h-[5.5rem] flex-col justify-center gap-1 px-2 py-2 text-center">
+            <dt className="text-sm text-muted-foreground lg:text-lg">{label}</dt>
+            <dd className="order-first text-3xl font-bold tabular-nums lg:text-4xl">{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </section>
   );
 }
 

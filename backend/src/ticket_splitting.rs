@@ -12,6 +12,10 @@ use crate::{
     trip_tolls as tolls,
 };
 
+#[path = "ticket_bridge_guard.rs"]
+mod bridge_guard;
+pub(crate) use bridge_guard::guard_boundaries;
+
 const MAX_POINTS: usize = 20_000;
 const MAX_GAP_SECONDS: i64 = 24 * 60 * 60;
 const JOIN_RADIUS_KM: f64 = 2.0;
