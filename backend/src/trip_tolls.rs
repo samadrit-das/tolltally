@@ -45,7 +45,7 @@ pub(crate) fn worker_count() -> usize {
     std::env::var("TOLLTALLY_TOLL_WORKERS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(2)
+        .unwrap_or(5)
         .clamp(1, 16)
 }
 

@@ -4,18 +4,21 @@ import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
 
 PROCESSORS = Path(__file__).resolve().parents[1] / "processors"
 sys.path.insert(0, str(PROCESSORS))
 
-from trip_engine import Point, clean_points, detect_stops, point_csv, split_vehicle, vehicle_class
+from trip_engine import Point, TollGuruRun, clean_points, detect_stops, km, point_csv, split_vehicle, vehicle_class
 
 
 class TripEngineTests(unittest.TestCase):
     def test_pricing_type_and_segmentation_class_are_independent(self):
         three, config3 = vehicle_class({"vehicle_type": "3AxlesTruck"})
         five, config5 = vehicle_class({"vehicle_type": "5AxlesTruck"})
-        self.assertEqual((three, config3[:4]), (five, config5[:4]))
+        self.assertEqual((three, config3[0]), (five, config5[0]))
         self.assertEqual((config3[-1], config5[-1]), ("3AxlesTruck", "5AxlesTruck"))
         self.assertEqual(vehicle_class({"type": "truck", "axles": 5})[1][-1], "5AxlesTruck")
 
@@ -48,6 +51,20 @@ class TripEngineTests(unittest.TestCase):
         self.assertEqual(trip["gps_quality"]["gap_count"], 1)
         self.assertTrue(any(warning["type"] == "no_safe_stop_within_24_hours"
                             for warning in result["warnings"]))
+
+    def test_fixed_dwell_accepts_seventy_five_meters_for_fifteen_minutes(self):
+        start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        for dwell in (14, 15):
+            with self.subTest(dwell=dwell):
+                pings = [(0, 40), (2, 40.007), (4, 40.014),
+                         (7, 40.0146), (10, 40.0146), (13, 40.0146), (16, 40.0146),
+                         (4 + dwell, 40.0146), (5 + dwell, 40.020),
+                         (6 + dwell, 40.027), (7 + dwell, 40.034)]
+                points = [Point("v", lat, -74, start + timedelta(minutes=minute)) for minute, lat in pings]
+                result = split_vehicle(points, "v", {"vehicle_type": "5AxlesTruck"}, [])
+                self.assertEqual(result["threshold_minutes"], 15)
+                self.assertEqual(len(result["trips"]), 1 if dwell == 14 else 2)
+                self.assertEqual(sum(len(trip["points"]) for trip in result["trips"]), len(points))
 
     def test_silence_and_discontinuity_are_distinguished(self):
         start = datetime(2026, 12, 1, tzinfo=timezone.utc)
@@ -104,6 +121,64 @@ class TripEngineTests(unittest.TestCase):
         self.assertEqual([p.latitude for p in points], [40, 40, 40, 40.003])
         self.assertEqual((stats["isolated_spikes"], stats["boomerangs"]), (1, 1))
 
+    def test_haversine_measures_east_west_at_the_equator(self):
+        now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        a, b = Point("v", 0, 0, now), Point("v", 0, 1, now)
+        self.assertAlmostEqual(km(a, b), 111.195, places=3)
+        self.assertEqual(km(a, b), km(b, a))
+
+    def test_boomerang_near_duplicate_turnaround(self):
+        start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        rows = [{"lat": lat, "lon": -74, "timestamp": start + timedelta(minutes=minute)}
+                for minute, lat in [(0, 40), (30, 40.15), (30, 40.15),
+                                    (31, 40.1505), (32, 40.0005), (33, 40.003)]]
+        points, stats = clean_points(rows, "v")
+        self.assertEqual([point.latitude for point in points], [40, 40.0005, 40.003])
+        self.assertEqual(stats["exact_duplicates"], 1)
+        self.assertEqual(stats["boomerangs"], 1)
+
+    def test_routing_recovery_obeys_budget_and_reuses_segment_cache(self):
+        start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        points = [Point("v", 40 + i * .001, -74, start + timedelta(minutes=i)) for i in range(20)]
+        failure = {"http_status": 400, "ok": False, "response": {"message": "Routing failed"}}
+        def routed(toll_id):
+            return {"http_status": 200, "ok": True,
+                    "response": {"route": {"tolls": [{"id": toll_id}], "costs": {"minimumTollCost": 3}}}}
+
+        args = SimpleNamespace(api_url="https://example.invalid", api_key="test", send=True, max_calls=2)
+        with TemporaryDirectory() as temp:
+            with patch("trip_engine.send_tollguru", side_effect=[failure, routed("left")]) as send:
+                result, calls = TollGuruRun(args, Path(temp), {}).price_trip(points, "5AxlesTruck", "v")
+                self.assertEqual((calls, send.call_count), (2, 2))
+                self.assertEqual([part["status"] for part in result["segments"]], ["routed", "unresolved"])
+                self.assertEqual(result["segments"][1]["reason"], "call_budget_exhausted")
+            with patch("trip_engine.send_tollguru", return_value=routed("right")) as send:
+                result, calls = TollGuruRun(args, Path(temp), {}).price_trip(points, "5AxlesTruck", "v")
+                self.assertEqual((calls, send.call_count), (1, 1))
+                self.assertEqual(result["recovery"], "recovered")
+                self.assertEqual(result["tolls"], [{"id": "left"}, {"id": "right"}])
+                self.assertEqual(result["segments"][0]["end_index"], result["segments"][1]["start_index"])
+                self.assertEqual([(part["start_index"], part["end_index"]) for part in result["routed_ranges"]],
+                                 [(0, len(points) - 1)])
+            args.send = False
+            with patch("trip_engine.send_tollguru") as send:
+                cached, calls = TollGuruRun(args, Path(temp), {}).price_trip(points, "5AxlesTruck", "v")
+                send.assert_not_called()
+                self.assertEqual((cached, calls), (result, 0))
+
+    def test_only_small_routing_failures_are_dropped(self):
+        start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        points = [Point("v", 40 + i * .001, -74, start + timedelta(minutes=i)) for i in range(20)]
+        failure = {"http_status": 500, "ok": False, "response": {"code": "ROUTING_ERROR"}}
+        args = SimpleNamespace(api_url="https://example.invalid", api_key="test", send=True, max_calls=10)
+        with TemporaryDirectory() as temp, patch("trip_engine.send_tollguru", return_value=failure):
+            pricing = TollGuruRun(args, Path(temp), {})
+            result, calls = pricing.price_trip(points, "5AxlesTruck", "v", max_depth=0)
+            self.assertEqual((calls, result["segments"][0]["status"]), (1, "unresolved"))
+            result, calls = pricing.price_trip(points[:8], "5AxlesTruck", "small")
+            self.assertEqual((calls, result["segments"][0]["status"]), (1, "dropped"))
+            self.assertEqual(result["tolls"], [])
+
     def test_fragments_join_neighbours_and_bridge_keeps_the_left_id(self):
         base = datetime(2026, 12, 1, tzinfo=timezone.utc)
         points = [Point("v", lat, -74, base + timedelta(minutes=minute)) for minute, lat in
@@ -120,9 +195,9 @@ class TripEngineTests(unittest.TestCase):
         self.assertEqual(merged["bridge_calls"], 1)
         self.assertTrue(merged["merged_boundaries"][0]["protected"])
 
-    def test_24_hour_cut_uses_a_short_stop_below_class_threshold(self):
+    def test_24_hour_cut_can_use_a_stop_shorter_than_fifteen_minutes(self):
         base = datetime(2026, 12, 1, tzinfo=timezone.utc)
-        times = [15 * index + (3 if index >= 85 else 0) for index in range(110)]
+        times = [15 * index - (4 if index >= 85 else 0) for index in range(110)]
         points = [Point("v", 40 + (index - (index >= 85)) * .08, -74,
                         base + timedelta(minutes=minute)) for index, minute in enumerate(times)]
         result = split_vehicle(points, "v", {"vehicle_type": "5AxlesTruck"}, [])

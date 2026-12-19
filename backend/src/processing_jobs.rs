@@ -28,6 +28,7 @@ use std::{
 };
 
 static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+static ENQUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static JOB_CHANGES: LazyLock<tokio::sync::watch::Sender<()>> =
     LazyLock::new(|| tokio::sync::watch::Sender::new(()));
 pub fn start(db: Database) {
@@ -88,9 +89,16 @@ pub async fn create(
         .count_documents(filter.clone())
         .await
         .map_err(api::internal)? as i64;
+    let _enqueue = ENQUEUE.lock().await;
+    let jobs = db.collection::<Document>("processing_jobs");
+    if let Some(existing) = jobs.find_one(doc! {"filter": &filter, "status": {"$in": ["queued", "running"]}})
+        .projection(doc! {"_id": 1}).await.map_err(api::internal)?
+    {
+        let id = existing.get_object_id("_id").map_err(api::internal)?;
+        return Ok((StatusCode::ACCEPTED, Json(json!({"id": id.to_hex()}))));
+    }
     let id = ObjectId::new();
-    db.collection::<Document>("processing_jobs")
-        .insert_one(doc! {
+    jobs.insert_one(doc! {
             "_id": id, "filter": filter, "vehicles": request.vehicles, "status": "queued",
             "total": total, "created_at": DateTime::now(),
         })
@@ -105,96 +113,118 @@ pub async fn create(
 }
 
 async fn run_job(db: &Database) -> Result<bool, Error> {
-    let Ok(_processing) = api::PROCESSING.try_lock() else {
-        return Ok(false);
-    };
     let jobs = db.collection::<Document>("processing_jobs");
-    let results = db.collection::<Document>("processing_job_results");
-    let Some(job) = jobs
+    let Some(next) = jobs
         .find_one(doc! {"status": {"$in": ["queued", "running"]}})
         .sort(doc! {"_id": 1})
+        .projection(doc! {"_id": 1})
         .await
         .map_err(api::internal)?
     else {
         return Ok(false);
     };
-    let id = job.get_object_id("_id").map_err(api::internal)?;
-    let job_key = doc! {"_id": id};
-    if job.get_str("status").ok() == Some("queued") {
-        jobs.update_one(
-            job_key.clone(),
-            doc! {"$set": {"status": "running", "started_at": DateTime::now()}},
-        )
-        .await
-        .map_err(api::internal)?;
-        JOB_CHANGES.send_replace(());
+    let id = next.get_object_id("_id").map_err(api::internal)?;
+    // The enqueue notification wakes an idle worker. If another operation
+    // owns the trip lock, wait for its release instead of polling the lock.
+    let _processing = api::PROCESSING.lock().await;
+    let Some(job) = jobs.find_one_and_update(
+        doc! {"_id": id, "status": {"$in": ["queued", "running"]}},
+        vec![doc! {"$set": {"status": "running",
+            "started_at": {"$ifNull": ["$started_at", "$$NOW"]}}}],
+    ).await.map_err(api::internal)? else { return Ok(true); };
+    JOB_CHANGES.send_replace(());
+    api::log("toll_job_started", json!({"job_id": id.to_hex(), "workers": trip_tolls::worker_count()}));
+
+    tokio::select! {
+        result = process_job(db, &job, id) => result,
+        () = wait_until_job_removed(db, id) => {
+            api::log("toll_job_removed", json!({"job_id": id.to_hex()}));
+            Ok(true)
+        }
     }
+}
+
+async fn wait_until_job_removed(db: &Database, id: ObjectId) {
+    let jobs = db.collection::<Document>("processing_jobs");
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if matches!(jobs.find_one(doc! {"_id": id})
+            .projection(doc! {"_id": 1}).await, Ok(None))
+        {
+            return;
+        }
+    }
+}
+
+async fn process_job(db: &Database, job: &Document, id: ObjectId) -> Result<bool, Error> {
+    let jobs = db.collection::<Document>("processing_jobs");
+    let results = db.collection::<Document>("processing_job_results");
+    let job_key = doc! {"_id": id, "status": "running"};
     let (client, url) = trip_tolls::client()?;
     let filter = job.get_document("filter").map_err(api::internal)?;
     let budget = trip_tolls::CallBudget::new(usize::MAX);
-    crate::ticket_splitting::guard_boundaries(db, &client, &url, filter, &budget).await?;
-    let active_total = db.collection::<Document>("trips").count_documents(filter.clone())
-        .await.map_err(api::internal)? as i64;
-    jobs.update_one(job_key.clone(), doc! {"$set": {"total": active_total}})
-        .await.map_err(api::internal)?;
-    // A later trip can finish before an earlier one. Resume from the recorded
-    // trip IDs rather than the greatest ID, which may be beyond unfinished work.
-    let pending = db
-        .collection::<Document>("trips")
-        .aggregate([
-            doc! {"$match": filter},
-            doc! {"$sort": {"_id": 1}},
-            doc! {"$lookup": {
-                "from": "processing_job_results", "localField": "_id", "foreignField": "trip_key",
-                "pipeline": [{"$match": {"job_id": id}}, {"$project": {"_id": 1}}], "as": "_job_result",
-            }},
-            doc! {"$match": {"_job_result.0": {"$exists": false}}},
-            doc! {"$unset": "_job_result"},
-        ])
-        .await
-        .map_err(api::internal)?;
-    let mut workers = pending
+    let trips = db.collection::<Document>("trips");
+    let mut vehicles: Vec<_> = trips.distinct("vehicle_id", filter.clone())
+        .await.map_err(api::internal)?
+        .into_iter().filter_map(|value| value.as_str().map(str::to_owned)).collect();
+    vehicles.sort_unstable();
+    let guarded: std::collections::HashSet<&str> = job.get_array("guarded_vehicles")
+        .into_iter().flatten().filter_map(|value| value.as_str()).collect();
+    let parallelism = trip_tolls::worker_count();
+    // Vehicle workers share the provider limit. A single-vehicle job can
+    // use the same slots for trip pricing once its ordered checks are done.
+    let trip_parallelism = if vehicles.len() == 1 { parallelism } else { 1 };
+    jobs.update_one(job_key.clone(), doc! {"$set": {"phase": "checking_boundaries",
+        "vehicle_total": vehicles.len() as i64}}).await.map_err(api::internal)?;
+    JOB_CHANGES.send_replace(());
+
+    let mut workers = stream::iter(vehicles)
         .take_while(|_| futures::future::ready(!budget.is_stopped()))
-        .map(|row| {
-            let (client, url, budget, results) = (&client, &url, &budget, &results);
+        .map(|vehicle| {
+            let (jobs, job_key, client, url, budget) = (&jobs, &job_key, &client, &url, &budget);
+            let already_guarded = guarded.contains(vehicle.as_str());
             async move {
-                let trip = row.map_err(|error| {
+                let result = async {
+                    if budget.is_stopped() {
+                        return Ok(());
+                    }
+                    let vehicle_filter = doc! {"$and": [filter.clone(), doc! {"vehicle_id": &vehicle}]};
+                    if !already_guarded {
+                        crate::ticket_splitting::guard_boundaries(db, client, url, &vehicle_filter, budget).await?;
+                        if budget.is_stopped() {
+                            return Ok(());
+                        }
+                        jobs.update_one(job_key.clone(), doc! {"$addToSet": {"guarded_vehicles": &vehicle}})
+                            .await.map_err(api::internal)?;
+                        JOB_CHANGES.send_replace(());
+                    }
+                    price_vehicle(db, client, url, id, vehicle_filter, budget, trip_parallelism).await
+                }.await;
+                if result.is_err() {
                     budget.stop();
-                    api::internal(error)
-                })?;
-                let key = trip.get("_id").cloned().ok_or_else(|| {
-                    budget.stop();
-                    api::internal("Trip has no _id")
-                })?;
-                let result_key = doc! {"job_id": id, "trip_key": key};
-                let mut result = trip_tolls::job_trip(db, client, url, &trip, budget).await;
-                result.extend(result_key.clone());
-                results.update_one(result_key, doc! {"$setOnInsert": result})
-                    .upsert(true)
-                    .await
-                    .map_err(|error| {
-                        budget.stop();
-                        api::internal(error)
-                    })?;
-                JOB_CHANGES.send_replace(());
-                Ok::<_, Error>(())
+                }
+                result
             }
         })
-        .buffer_unordered(trip_tolls::worker_count());
-
+        .buffer_unordered(parallelism);
     let mut first_error = None;
     while let Some(result) = workers.next().await {
         if let Err(error) = result {
             first_error.get_or_insert(error);
         }
     }
+    drop(workers);
     if let Some(error) = first_error {
         return Err(error);
     }
+    let active_total = trips.count_documents(filter.clone()).await.map_err(api::internal)? as i64;
+    jobs.update_one(job_key.clone(), doc! {"$set": {"total": active_total}, "$unset": {"phase": ""}})
+        .await.map_err(api::internal)?;
     if budget.is_stopped() {
         jobs.update_one(
             job_key,
-            doc! {"$set": {"status": "failed", "finished_at": DateTime::now()}},
+            doc! {"$set": {"status": "failed", "finished_at": DateTime::now(),
+                "reason": "The provider stopped processing. See the backend log for details."}},
         )
         .await
         .map_err(api::internal)?;
@@ -241,6 +271,73 @@ async fn run_job(db: &Database) -> Result<bool, Error> {
         );
     }
     Ok(true)
+}
+
+async fn price_vehicle(
+    db: &Database,
+    client: &reqwest::Client,
+    url: &str,
+    id: ObjectId,
+    filter: Document,
+    budget: &trip_tolls::CallBudget,
+    parallelism: usize,
+) -> Result<(), Error> {
+    // A later trip can finish before an earlier one. Resume from the recorded
+    // trip IDs rather than the greatest ID, which may be beyond unfinished work.
+    let results = db.collection::<Document>("processing_job_results");
+    let pending = db
+        .collection::<Document>("trips")
+        .aggregate([
+            doc! {"$match": filter},
+            doc! {"$sort": {"_id": 1}},
+            doc! {"$lookup": {
+                "from": "processing_job_results", "localField": "_id", "foreignField": "trip_key",
+                "pipeline": [{"$match": {"job_id": id}}, {"$project": {"_id": 1}}], "as": "_job_result",
+            }},
+            doc! {"$match": {"_job_result.0": {"$exists": false}}},
+            doc! {"$unset": "_job_result"},
+        ])
+        .await
+        .map_err(api::internal)?;
+    let mut workers = pending
+        .take_while(|_| futures::future::ready(!budget.is_stopped()))
+        .map(|row| {
+            let (client, url, budget, results) = (client, url, budget, &results);
+            async move {
+                let trip = row.map_err(|error| {
+                    budget.stop();
+                    api::internal(error)
+                })?;
+                let key = trip.get("_id").cloned().ok_or_else(|| {
+                    budget.stop();
+                    api::internal("Trip has no _id")
+                })?;
+                let result_key = doc! {"job_id": id, "trip_key": key};
+                let mut result = trip_tolls::job_trip(db, client, url, &trip, budget).await;
+                result.extend(result_key.clone());
+                results.update_one(result_key, doc! {"$setOnInsert": result})
+                    .upsert(true)
+                    .await
+                    .map_err(|error| {
+                        budget.stop();
+                        api::internal(error)
+                    })?;
+                JOB_CHANGES.send_replace(());
+                Ok::<_, Error>(())
+            }
+        })
+        .buffer_unordered(parallelism);
+
+    let mut first_error = None;
+    while let Some(result) = workers.next().await {
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub async fn list(State(db): State<Database>) -> Result<Json<Vec<Value>>, Error> {
@@ -292,7 +389,8 @@ async fn job_history(db: &Database) -> Result<Vec<Value>, Error> {
                     "tolls_saved": {"$sum": "$toll_count"},
                     "failed": {"$sum": {"$cond": [{"$eq": ["$status", "failed"]}, 1, 0]}}}}]
             }},
-            doc! {"$project": {"vehicles": 1, "status": 1, "total": 1,
+            doc! {"$project": {"vehicles": 1, "status": 1, "total": 1, "phase": 1, "reason": 1,
+                "vehicle_total": 1, "vehicles_checked": {"$toLong": {"$size": {"$ifNull": ["$guarded_vehicles", []]}}},
                 "processed": {"$toLong": {"$ifNull": [{"$first": "$counts.processed"}, 0]}},
                 "tolls_saved": {"$toLong": {"$ifNull": [{"$first": "$counts.tolls_saved"}, 0]}},
                 "failed": {"$toLong": {"$ifNull": [{"$first": "$counts.failed"}, 0]}}
@@ -303,8 +401,16 @@ async fn job_history(db: &Database) -> Result<Vec<Value>, Error> {
     let mut output = Vec::new();
     while let Some(job) = jobs.try_next().await.map_err(api::internal)? {
         let id = job.get_object_id("_id").map_err(api::internal)?;
+        let vehicles_checked = job.get_i64("vehicles_checked").unwrap_or_default();
+        let vehicle_total = job.get_i64("vehicle_total").ok();
+        let phase = match job.get_str("phase").ok() {
+            Some("checking_boundaries") if vehicle_total.is_some_and(|total| vehicles_checked >= total) => Some("pricing_trips"),
+            phase => phase,
+        };
         output.push(json!({"id": id.to_hex(), "status": job.get_str("status").ok(), "vehicles": job.get_str("vehicles").ok(),
             "total": job.get_i64("total").unwrap_or_default(), "processed": job.get_i64("processed").unwrap_or_default(),
+            "phase": phase, "reason": job.get_str("reason").ok(),
+            "vehicle_total": vehicle_total, "vehicles_checked": vehicles_checked,
             "tolls_saved": job.get_i64("tolls_saved").unwrap_or_default(),
             "failed": job.get_i64("failed").unwrap_or_default()}));
     }

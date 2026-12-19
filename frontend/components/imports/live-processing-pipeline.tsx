@@ -176,6 +176,12 @@ export function LiveProcessingPipeline({ activeImport }: { activeImport: ActiveI
                   <div className="min-w-0 text-sm">
                     <p className="break-words font-medium">{job.vehicles === 'all' ? 'All vehicles' : job.vehicles}</p>
                     <p className="text-muted-foreground">{formatInteger(job.processed)} / {formatInteger(job.total)} trips processed · {formatInteger(job.failed)} failed</p>
+                    {job.phase === 'checking_boundaries' && (
+                      <p className="text-muted-foreground">
+                        Checking ticket boundaries · {formatInteger(job.vehicles_checked ?? 0)} / {formatInteger(job.vehicle_total ?? 0)} vehicles checked
+                      </p>
+                    )}
+                    {job.reason && <p className="text-muted-foreground">{job.reason}</p>}
                     {job.tolls_saved !== undefined && <p className="text-muted-foreground">{formatInteger(job.tolls_saved)} tolls saved</p>}
                     {active(job) && <progress className="mt-1 w-full" value={job.processed} max={Math.max(1, job.total)}
                       aria-label="Trips processed" />}

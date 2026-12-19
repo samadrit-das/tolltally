@@ -55,7 +55,7 @@ Base URL `http://localhost:8080`. The dashboard and download routes below also a
 
 Batch processing routes return HTTP 200 after processing a batch and report per-vehicle, per-trip, or per-segment failures in their output. For example, an upstream HTTP 429 appears as `error.code = RATE_LIMIT` for the affected trip and stops further upstream calls for the batch.
 
-GPS imports use temporary disk storage to sort and deduplicate points and write one MongoDB batch at a time. Automatic detection starts after those writes settle and processes one vehicle at a time. Each vehicle's trip updates and reconciliation run in order. Toll processing uses a rolling queue for independent trips and legacy vehicle-day groups. A worker takes the next item as soon as it finishes. Set `TOLLTALLY_TOLL_WORKERS` to adjust the per-job limit from 1 to 16 (default 2), within your provider quota. Request budgets are shared across workers, including retries. Background jobs save each result as it finishes and resume by skipping only the trip IDs already recorded. Ticket-aware calculations keep each vehicle's entry and exit sequence ordered.
+GPS imports use temporary disk storage to sort and deduplicate points and write one MongoDB batch at a time. Automatic detection starts after those writes settle and processes one vehicle at a time. Each vehicle's trip updates and reconciliation run in order. Toll processing uses a rolling queue for independent trips and legacy vehicle-day groups. A worker takes the next item as soon as it finishes. Set `TOLLTALLY_TOLL_WORKERS` to adjust the per-job limit from 1 to 16 (default 5), within your provider quota. Request budgets are shared across workers, including retries. Background toll jobs check and price different vehicles concurrently within the worker limit. Each vehicle's ticket boundaries are checked in order before that vehicle is priced. A single-vehicle job can use the worker slots for trip pricing once its boundary check finishes. Jobs checkpoint completed checks and save each trip result as it finishes.
 
 ## Imports and reports
 
@@ -84,7 +84,7 @@ Detection request example:
 
 Supply 1–50 vehicle IDs. Use `date` for one UTC date, `from` and `to` for an inclusive UTC date range, or omit all three for a full-history result. Detection segments the same continuous vehicle trace before selecting intersecting trips. A trip retains its original endpoints, and its UTC start day owns the trip for reporting and reconciliation. A later day can return that same trip ID. An older next-day fragment is retired across the boundary only when its GPS observations are an exact subset of the replacement trace. Transaction exports use each toll event's own UTC timestamp when available.
 
-A protected interval is an object with `vehicle_id`, RFC 3339 `start`, and RFC 3339 `end`, backed by verified ticket entry and exit evidence. Detection normalizes observation times to UTC, sorts them, and recovers small fragments when possible. A standalone fragment requires at least two observations and 100 m of movement. Unpriceable fragments appear in `skipped_segments` and in the detection manifest. Length cuts use safe stops, and a trace that has no safe cut can exceed 24 hours. The legacy `recover_verified_ticket_segments` flag remains accepted since recovery now applies by default.
+A protected interval is an object with `vehicle_id`, RFC 3339 `start`, and RFC 3339 `end`, backed by verified ticket entry and exit evidence. Detection normalizes observation times to UTC, sorts them, and uses a 75 m stop radius with a 15-minute dwell threshold across all vehicle classes. GPS silence can also provide stop evidence. Detection recovers small fragments when possible. A standalone fragment requires at least two observations and 100 m of movement. Unpriceable fragments appear in `skipped_segments` and in the detection manifest. Length cuts use safe stops, and a trace that has no safe cut can exceed 24 hours. The legacy `recover_verified_ticket_segments` flag remains accepted since recovery now applies by default.
 
 Toll processing can price a short GPS bridge across an eligible boundary using the same provider settings, request cache, and call budget as trip pricing. A verified crossing allows the earlier and later traces to be priced together. The earlier trip ID is preserved, and the later trip becomes superseded when the new minimum is available. The per-vehicle `trip_split_manifests` record tracks detection decisions, recovered or unpriceable fragments, bridge calls, and published merges.
 
@@ -93,7 +93,7 @@ Toll processing can price a short GPS bridge across an eligible boundary using t
   "total_trips_detected":1,"total_trips_saved":1,"total_inserted":1,
   "total_updated":0,"total_skipped":0,"total_superseded":0,
   "vehicles":[{"vehicle_id":"921744111967402","status":"completed","trips_detected":1,"trips_saved":1,
-    "inserted":1,"updated":0,"skipped":0,"superseded":0,"threshold_minutes":60,
+    "inserted":1,"updated":0,"skipped":0,"superseded":0,"threshold_minutes":15,
     "trip_ids":["example_trip"],"details":"14 raw GPS points, 1 valid trips, 0 skipped segments"}]
 }
 ```

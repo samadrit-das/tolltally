@@ -14,7 +14,6 @@ import json
 import math
 import os
 import re
-import statistics
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
@@ -31,11 +30,14 @@ DEFAULT_API_URL = (
     "3001/gps-tracks-csv-upload-intermediate"
 )
 
-# Default minutes, lower minutes, upper minutes, cruise speed km/h, fallback provider type.
+STOP_RADIUS_M = 75.0
+MIN_STOP_MINUTES = 15.0
+
+# Cruise speed km/h for estimating GPS silence, and fallback provider type.
 CLASSES = {
-    "car": (10.0, 5.0, 20.0, 55.0, "2AxlesAuto"),
-    "truck2": (20.0, 10.0, 45.0, 65.0, "2AxlesTruck"),
-    "truck3plus": (60.0, 40.0, 120.0, 60.0, "3AxlesTruck"),
+    "car": (55.0, "2AxlesAuto"),
+    "truck2": (65.0, "2AxlesTruck"),
+    "truck3plus": (60.0, "3AxlesTruck"),
 }
 
 PROVIDER_SUFFIX = {
@@ -125,9 +127,10 @@ def km(a: Point, b: Point) -> float:
     r = 6371.0088
     dlat = math.radians(b.latitude - a.latitude)
     dlon = math.radians(b.longitude - a.longitude)
-    h = (math.sin(dlat / 2) ** 2 + math.cos(math.radians(a.latitude))
-         * math.cos(math.radians(b.latitude)) * math.sin(dlon / 2) ** 2)
-    return 2 * r * math.asin(min(1.0, math.sqrt(h)))
+    h = math.sin(dlat / 2) ** 2 + (
+        math.cos(math.radians(a.latitude)) * math.cos(math.radians(b.latitude)) * math.sin(dlon / 2) ** 2
+    )
+    return 2 * r * math.asin(math.sqrt(max(0.0, min(1.0, h))))
 
 
 def field(record: dict, *names: str) -> Any:
@@ -144,7 +147,7 @@ def field(record: dict, *names: str) -> Any:
     return None
 
 
-def vehicle_class(config: dict) -> tuple[str, tuple]:
+def vehicle_class(config: dict) -> tuple[str, tuple[float, str]]:
     """Classify explicit vehicle type / axle count conservatively."""
     raw = str(field(config, "vehicle_type", "type", "vehicle_class", "class") or "").lower()
     compact = re.sub(r"[^a-z0-9]+", "", raw)
@@ -164,15 +167,28 @@ def vehicle_class(config: dict) -> tuple[str, tuple]:
     elif axles == 2 or "2axle" in compact or "truck" in compact or "lorry" in compact:
         key = "truck2"
     else:
-        # Unknown types must not silently receive car thresholds.
+        # Unknown types must not silently receive a car toll classification.
         raise ValueError(f"Unknown vehicle configuration: {config}. Supply type/axles in vehicles.csv")
-    default, lower, upper, cruise, provider = CLASSES[key]
+    cruise, provider = CLASSES[key]
     if explicit:
         axle_count, kind = explicit.groups()
         provider = f"{axle_count}Axles{PROVIDER_SUFFIX[kind]}"
     elif provider.endswith("Truck") and axles is not None and 2 <= axles <= 9:
         provider = f"{axles}AxlesTruck"
-    return key, (default, lower, upper, cruise, provider)
+    return key, (cruise, provider)
+
+
+def return_glitch(start: Point, far: Point, last_far: Point, returned: Point, max_kmh: float) -> str | None:
+    outward_hours = (far.timestamp - start.timestamp).total_seconds() / 3600
+    return_hours = (returned.timestamp - last_far.timestamp).total_seconds() / 3600
+    if not (outward_hours > 0 and 0 < return_hours <= 0.25):
+        return None
+    if km(last_far, returned) <= max_kmh * return_hours or km(start, returned) > 0.1:
+        return None
+    outward = km(start, far)
+    if outward > max_kmh * outward_hours:
+        return "isolated_spikes" if outward_hours <= 0.25 else None
+    return "boomerangs" if outward >= 0.1 else None
 
 
 def clean_points(raw: list[dict], vehicle_id: str, max_kmh: float = 160.0) -> tuple[list[Point], dict]:
@@ -215,27 +231,25 @@ def clean_points(raw: list[dict], vehicle_id: str, max_kmh: float = 160.0) -> tu
         previous = point
         while len(clean) >= 2:
             a, b = clean[-2:]
-            out_h = (b.timestamp - a.timestamp).total_seconds() / 3600
-            back_h = (point.timestamp - b.timestamp).total_seconds() / 3600
-            if not (out_h > 0 and 0 < back_h <= 0.25):
-                break
-            outward, returning = km(a, b), km(b, point)
-            if returning <= max_kmh * back_h or km(a, point) > 0.1:
-                break
-            if outward > max_kmh * out_h:
-                if out_h > 0.25:
-                    break
-                stats["isolated_spikes"] += 1
-            elif outward >= 0.1:
+            glitch = return_glitch(a, b, b, point, max_kmh)
+            if glitch:
+                stats[glitch] += 1
+                clean.pop()
+                continue
+            # A second observation near the false turnaround can hide the
+            # original outward leg from the three-point check.
+            if (len(clean) >= 3 and b.timestamp - a.timestamp <= timedelta(minutes=15)
+                    and km(a, b) <= 0.1
+                    and return_glitch(clean[-3], a, b, point, max_kmh) == "boomerangs"):
                 stats["boomerangs"] += 1
-            else:
-                break
-            clean.pop()
+                del clean[-2:]
+                continue
+            break
         clean.append(point)
     return clean, dict(stats)
 
 
-def detect_stops(points: list[Point], cruise_kmh: float, stop_radius_m: float = 60.0,
+def detect_stops(points: list[Point], cruise_kmh: float, stop_radius_m: float = STOP_RADIUS_M,
                  silence_seconds: float = 180.0) -> tuple[list[Stop], list[dict]]:
     stops: list[Stop] = []
     warnings: list[dict] = []
@@ -285,32 +299,6 @@ def detect_stops(points: list[Point], cruise_kmh: float, stop_radius_m: float = 
     return stops, warnings
 
 
-def otsu_threshold(values: list[float], default: float, lower: float, upper: float) -> tuple[float, str]:
-    if len(values) < 20:
-        return default, "class_default_insufficient_stops"
-    values = sorted(math.log(max(v, 0.01)) for v in values)
-    best_score, best_split = -1.0, -1
-    total = math.fsum(values)
-    left_sum = math.fsum(values[:2])
-    for idx in range(3, len(values)-3):
-        left_sum += values[idx - 1]
-        if values[idx] == values[idx - 1]:
-            continue
-        right_count = len(values) - idx
-        score = (idx * right_count / len(values)**2) * ((total - left_sum) / right_count - left_sum / idx)**2
-        if score > best_score:
-            best_score, best_split = score, idx
-    if best_split < 0:
-        return default, "class_default_no_distinct_groups"
-    left, right = values[:best_split], values[best_split:]
-    # Separation of the clusters in log space, not just a high Otsu score.
-    if math.exp(statistics.mean(right) - statistics.mean(left)) < 2.5:
-        return default, "class_default_weak_separation"
-    # Geometric midpoint between the two groups' adjacent boundaries.
-    candidate = math.exp((values[best_split-1] + values[best_split]) / 2)
-    return max(lower, min(upper, candidate)), "learned_otsu_log"
-
-
 def cleaned_distance_km(points: list[Point], min_step_m: float = 20.0) -> float:
     if not points:
         return 0.0
@@ -344,11 +332,8 @@ def split_vehicle(points: list[Point], vehicle_id: str, config: dict,
                   recover_verified_ticket_segments: bool = False, *,
                   bridge_guard=None, length_stop_allowed=None) -> dict:
     # The legacy recovery flag remains accepted. Fragment recovery now applies to every trip.
-    cls, (default, low, high, cruise, tollguru_type) = vehicle_class(config)
+    cls, (cruise, tollguru_type) = vehicle_class(config)
     stops, warnings = detect_stops(points, cruise)
-    threshold, threshold_source = otsu_threshold(
-        [stop.minutes for stop in stops if stop.kind != "discontinuity"], default, low, high
-    )
     boundaries = {}
     length_stops = {}
     decisions = {}
@@ -365,7 +350,7 @@ def split_vehicle(points: list[Point], vehicle_id: str, config: dict,
             continue
         if stop.kind != "discontinuity":
             length_stops[idx] = stop
-            if stop.minutes < threshold:
+            if stop.minutes < MIN_STOP_MINUTES:
                 continue
         previous = boundaries.get(idx)
         if previous is None or stop.kind == "discontinuity" or (
@@ -513,7 +498,7 @@ def split_vehicle(points: list[Point], vehicle_id: str, config: dict,
     ]
     return {
         "vehicle_id": vehicle_id, "class": cls, "tollguru_type": tollguru_type,
-        "threshold_minutes": round(threshold, 2), "threshold_source": threshold_source,
+        "threshold_minutes": MIN_STOP_MINUTES, "threshold_source": "fixed_stop_rule",
         "total_clean_points": len(points), "stop_count": len(stops),
         "protected_splits_avoided": len(protected_indexes),
         "stops": [asdict(stop) for stop in stops], "warnings": warnings, "trips": trips,
@@ -667,6 +652,25 @@ def ticket_endpoint(event, points, entry):
     return min(candidates)[1] if candidates else None
 
 
+def routing_failure(reply):
+    if not isinstance(reply, dict) or reply.get("http_status") in (401, 403, 429):
+        return False
+    body = reply.get("response")
+    if not isinstance(body, dict):
+        return False
+    error = body.get("error")
+    details = error if isinstance(error, dict) else {}
+    codes = (body.get("code"), details.get("code"), body.get("status"))
+    if any(str(code).upper() == "ROUTING_ERROR" for code in codes):
+        return True
+    message = " ".join(str(value) for value in (
+        error, body.get("message"), body.get("value"), body.get("body"), details.get("message"),
+    )).lower()
+    return reply.get("http_status") == 400 and bool(re.search(
+        r"\brouting\b|\bno route\b|\bno matching route\b|\bmap[ -]matching\b", message
+    ))
+
+
 class TollGuruRun:
     def __init__(self, args, output, config):
         self.args = args
@@ -713,6 +717,89 @@ class TollGuruRun:
         if response.get("http_status") in (401, 403, 429):
             self.remaining = 0
         return response, 1
+
+    def price_trip(self, points, vehicle_type, trip_id, *, min_points=10, max_depth=6):
+        if len(points) < 2:
+            return None, 0
+        key, cache_path, direct = self.cached(point_csv(points), vehicle_type, trip_id)
+        if direct is not None:
+            return direct, 0
+        recovery_path = cache_path.with_name(f"{key}.recovery.json")
+        try:
+            recovery = json.loads(recovery_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            recovery = None
+        if isinstance(recovery, dict) and recovery.get("request_hash") == key:
+            return recovery, 0
+
+        segments = []
+        routed_ranges = []
+        tolls = []
+        calls = 0
+
+        def visit(section, offset, depth):
+            nonlocal calls
+            csv_body = point_csv(section)
+            part_key, part_path, reply = self.cached(csv_body, vehicle_type, trip_id)
+            failure_path = part_path.with_name(f"{part_key}.routing-error.json")
+            if reply is None:
+                try:
+                    reply = json.loads(failure_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
+                if not routing_failure(reply):
+                    reply, attempts = self.price(csv_body, vehicle_type, trip_id)
+                    calls += attempts
+                    if routing_failure(reply):
+                        failure_path.parent.mkdir(parents=True, exist_ok=True)
+                        failure_path.write_text(json.dumps(reply, indent=2), encoding="utf-8")
+            events = toll_events(reply)
+            part = {
+                "start": point_time(section[0]), "end": point_time(section[-1]),
+                "start_index": offset, "end_index": offset + len(section) - 1,
+                "points": len(section), "request_hash": part_key,
+            }
+            if events is not None:
+                tolls.extend(events)
+                if routed_ranges and routed_ranges[-1]["end_index"] == offset:
+                    routed_ranges[-1].update(end=part["end"], end_index=part["end_index"])
+                else:
+                    routed_ranges.append({name: part[name] for name in ("start", "end", "start_index", "end_index")})
+                segments.append(dict(part, status="routed",
+                                     provider_costs=reply["response"]["route"].get("costs")))
+            elif routing_failure(reply):
+                if len(section) < max(4, min_points):
+                    segments.append(dict(part, status="dropped", reason="routing_error_small_slice"))
+                elif depth >= max_depth:
+                    segments.append(dict(part, status="unresolved", reason="routing_error_depth_limit"))
+                else:
+                    mid = len(section) // 2
+                    # Share the cut observation so neither side loses a connecting GPS edge.
+                    visit(section[:mid], offset, depth + 1)
+                    visit(section[mid - 1:], offset + mid - 1, depth + 1)
+            else:
+                reason = "provider_request_failed"
+                if reply is None:
+                    reason = "call_budget_exhausted" if self.remaining == 0 and self.args.send else "response_unavailable"
+                segments.append(dict(part, status="unresolved", reason=reason))
+            return reply
+
+        original = visit(points, 0, 0)
+        if not routing_failure(original):
+            return original, calls
+
+        # Keep each successful provider response in its own cache file. A partial
+        # trace cannot establish a whole-route price or prove a ticket crossing.
+        complete = all(part["status"] == "routed" for part in segments)
+        recovery = {
+            "request_hash": key, "http_status": original["http_status"], "ok": complete,
+            "recovery": "recovered" if complete else "partial",
+            "segments": segments, "routed_ranges": routed_ranges, "tolls": tolls,
+        }
+        if all(part["status"] != "unresolved" for part in segments):
+            recovery_path.parent.mkdir(parents=True, exist_ok=True)
+            recovery_path.write_text(json.dumps(recovery, indent=2), encoding="utf-8")
+        return recovery, calls
 
     def boundary(self, a, b):
         def clear(trip, left):
@@ -820,12 +907,17 @@ def main():
         csv_file.write_text(body, encoding="utf-8")
         metadata = {k: v for k, v in trip.items() if k != "points"}
         metadata["csv_file"] = str(csv_file)
-        response, calls = pricing.price(body, trip["tollguru_type"], trip["trip_id"])
+        response, calls = pricing.price_trip(trip["points"], trip["tollguru_type"], trip["trip_id"])
         if response is not None:
             response_file = out / f"{trip['trip_id']}.response.json"
             response_file.write_text(json.dumps(response, indent=2), encoding="utf-8")
             metadata["tollguru"] = {"cached": calls == 0, "http_status": response["http_status"],
-                                   "ok": response["ok"]}
+                                   "ok": response["ok"], "api_calls": calls}
+            if "recovery" in response:
+                metadata["tollguru"].update(
+                    status=response["recovery"], segments=response["segments"],
+                    routed_ranges=response["routed_ranges"],
+                )
         elif args.send:
             metadata["tollguru"] = {"status": "deferred"}
         manifest["trips"].append(metadata)

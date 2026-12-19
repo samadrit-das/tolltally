@@ -504,6 +504,10 @@ export interface TollJob {
   processed: number;
   failed: number;
   tolls_saved?: number;
+  phase?: 'checking_boundaries' | 'pricing_trips' | null;
+  reason?: string | null;
+  vehicle_total?: number | null;
+  vehicles_checked?: number | null;
 }
 
 export const backendOperations = {

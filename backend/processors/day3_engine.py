@@ -360,7 +360,7 @@ def analyze(payload, sender=None):
     if len(clean) < 2:
         raise InsufficientGps('Fewer than 2 usable points after cleaning')
     date = clean[0].timestamp.strftime('%Y-%m-%d')
-    vclass, (_, _, _, _, tollguru_type) = vehicle_class(config)
+    vclass, (_, tollguru_type) = vehicle_class(config)
     api_url = os.getenv('TOLLGURU_API_URL')
     api_key = os.getenv('TOLLGURU_API_KEY', '')
     if not api_key and sender is None:
