@@ -7,6 +7,7 @@ import { HorizontalBarChart } from '@/components/charts/horizontal-bar-chart';
 import { TollTrendChart } from '@/components/charts/toll-trend-chart';
 import { TollActivityMap } from '@/components/maps/toll-activity-map';
 import { DataState } from '@/components/shared/data-state';
+import { DataLimitationBanner } from '@/components/shared/data-limitation-banner';
 import { EmptyState, PageHeader, SectionCard } from '@/components/shared/ui-kit';
 import { Button } from '@/components/ui/button';
 import {
@@ -48,6 +49,8 @@ export function DashboardView() {
         title="Dashboard"
         description="Toll spend, crossings, and fleet activity for the selected period."
       />
+
+      <DataLimitationBanner />
 
       <DataState data={summary.data} error={summary.error} onRetry={() => void summary.mutate()} rows={2} loadingLabel="Loading fleet metrics">
         {(fleet) => <FleetMetrics fleet={fleet} />}
