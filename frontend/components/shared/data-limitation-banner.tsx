@@ -30,7 +30,7 @@ export function DataLimitationBanner() {
           Data availability notice
         </p>
         <p className="mt-1 text-sm">
-          Some live dashboard data may be incomplete because the connected MongoDB storage is constrained. The demo view contains the full dataset if you need a complete review.
+          Some live dashboard data may be incomplete because the connected MongoDB storage is constrained only 10 vehicles data is there. The demo view in my local contains the full dataset if you need a complete review.
         </p>
       </div>
     </aside>
