@@ -17,13 +17,12 @@ mod vehicle_settings;
 
 use axum::{
     extract::DefaultBodyLimit,
-    http::{header, HeaderValue, Method},
     middleware,
     routing::{get, post},
     Router,
 };
 use mongodb::Database;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{Any, CorsLayer};
 
 pub fn app(db: Database) -> Router {
     let read = Router::new()
@@ -75,11 +74,6 @@ pub fn app(db: Database) -> Router {
         .layer(DefaultBodyLimit::max(
             import_routes::MAX_GPS_UPLOAD + import_routes::MULTIPART_OVERHEAD,
         ));
-    let origins: Vec<HeaderValue> = std::env::var("CORS_ORIGINS")
-        .unwrap_or_else(|_| "http://localhost:3000,http://127.0.0.1:3000".into())
-        .split(',')
-        .filter_map(|origin| origin.trim().parse().ok())
-        .collect();
     Router::new()
         .merge(read.clone())
         .nest("/api", read)
@@ -102,8 +96,12 @@ pub fn app(db: Database) -> Router {
         .layer(middleware::from_fn(api::json_errors))
         .layer(
             CorsLayer::new()
-                .allow_origin(origins)
-                .allow_methods([Method::GET, Method::POST, Method::PATCH])
-                .allow_headers([header::CONTENT_TYPE, header::ACCEPT]),
+                // The frontend is deployed independently (for example on
+                // Netlify), so the API must answer preflight requests from
+                // any browser origin. Do not enable credentials with this
+                // policy; authentication is not cookie-based.
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any),
         )
 }
