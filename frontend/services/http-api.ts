@@ -440,6 +440,8 @@ export interface ProcessingStatus {
 export interface DetectionOptions {
   vehicles: string;
   date?: string;
+  from?: string;
+  to?: string;
   min_trip_km?: number;
   protected_intervals?: Array<{ vehicle_id: string; start: string; end: string }>;
 }
@@ -447,6 +449,8 @@ export interface DetectionOptions {
 export interface CalculationOptions {
   vehicles: string;
   date?: string;
+  from?: string;
+  to?: string;
   max_calls?: number;
 }
 
@@ -508,10 +512,13 @@ export interface TollJob {
   reason?: string | null;
   vehicle_total?: number | null;
   vehicles_checked?: number | null;
+  from?: string | null;
+  to?: string | null;
 }
 
 export const backendOperations = {
-  startTollJob: (vehicles: string) => post<{ id: string }>('/processing/jobs', { vehicles }),
+  startTollJob: (vehicles: string, range?: { from?: string; to?: string }) =>
+    post<{ id: string }>('/processing/jobs', { vehicles, ...range }),
   getTollJobs: () => request<TollJob[]>('/processing/jobs'),
   openTollJobEvents: () => new EventSource(`${BASE_URL}/processing/jobs/events`),
   openImportEvents: () => new EventSource(`${BASE_URL}/import/events`),

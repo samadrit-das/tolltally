@@ -19,6 +19,8 @@ use crate::api::{self, Error};
 pub struct ProcessRequest {
     pub(crate) vehicles: String,
     date: Option<String>,
+    pub(crate) from: Option<String>,
+    pub(crate) to: Option<String>,
     max_calls: Option<usize>,
 }
 
@@ -822,12 +824,25 @@ pub(crate) fn trip_filter(input: &ProcessRequest) -> Result<Document, Error> {
             doc! {"$in": ids.into_iter().collect::<Vec<_>>()},
         );
     }
-    if let Some(day) = input.date.as_deref().map(api::day).transpose()? {
+    let legacy_day = input.date.as_deref().map(api::day).transpose()?;
+    let from = input.from.as_deref().map(api::day).transpose()?.or(legacy_day.clone());
+    let to = input.to.as_deref().map(api::day).transpose()?.or(legacy_day);
+    if from.zip(to).is_some_and(|(from, to)| from > to) {
+        return Err(api::bad("from must be on or before to"));
+    }
+    if let Some((from, to)) = from.zip(to) {
+        let from_text = from.to_string();
+        let to_text = to.to_string();
+        let date_range = doc! {"$gte": &from_text, "$lte": &to_text};
+        let start_range = doc! {
+            "$gte": format!("{from_text}T00:00:00"),
+            "$lte": format!("{to_text}T23:59:59.999999"),
+        };
         filter.insert(
             "$or",
             vec![
-                doc! {"date": day.to_string()},
-                doc! {"date": {"$exists": false}, "start": {"$regex": format!("^{day}T")}},
+                doc! {"date": date_range},
+                doc! {"date": {"$exists": false}, "start": start_range},
             ],
         );
     }

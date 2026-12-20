@@ -7,6 +7,7 @@ import useSWR from 'swr';
 import { DataState } from '@/components/shared/data-state';
 import { SectionCard, StatusBadge } from '@/components/shared/ui-kit';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { refreshAllData, useVehicleConfig } from '@/hooks/use-tolltally';
 import { downloadBlob } from '@/lib/download';
 import { getErrorMessage } from '@/lib/errors';
@@ -39,6 +40,8 @@ export function LiveProcessingPipeline({ activeImport }: { activeImport: ActiveI
   const vehicles = useVehicleConfig();
   const [scope, setScope] = useState<'all' | 'selected'>('all');
   const [selection, setSelection] = useState<string[]>([]);
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
   const [starting, setStarting] = useState(false);
   const [pending, setDetecting] = useState(false);
   const recalculation = activeImport?.kind === 'recalculation';
@@ -51,6 +54,7 @@ export function LiveProcessingPipeline({ activeImport }: { activeImport: ActiveI
   const watched = useRef(new Set<string>());
   const shouldStream = awaitingSnapshot || jobs.data?.some(active) === true;
   const detectionIssues = detection?.vehicles.filter((vehicle) => vehicle.status !== 'completed' && vehicle.status !== 'no_data') ?? [];
+  const invalidDateRange = Boolean(fromDate || toDate) && (!fromDate || !toDate || fromDate > toDate);
 
   useEffect(() => {
     if (!shouldStream) return;
@@ -76,9 +80,11 @@ export function LiveProcessingPipeline({ activeImport }: { activeImport: ActiveI
 
   async function run(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (invalidDateRange) return;
     setStarting(true);
     try {
-      const result = await backendOperations.startTollJob(scope === 'all' ? 'all' : selection.join(','));
+      const result = await backendOperations.startTollJob(scope === 'all' ? 'all' : selection.join(','),
+        fromDate && toDate ? { from: fromDate, to: toDate } : undefined);
       watched.current.add(result.id);
       setAwaitingSnapshot(true);
       setStreamVersion((version) => version + 1);
@@ -90,10 +96,14 @@ export function LiveProcessingPipeline({ activeImport }: { activeImport: ActiveI
   }
 
   async function recalculateTrips() {
+    if (invalidDateRange) return;
     setDetecting(true);
     setDetection(null);
     try {
-      setDetection(await backendOperations.detectTrips({ vehicles: 'all' }));
+      setDetection(await backendOperations.detectTrips({
+        vehicles: 'all',
+        ...(fromDate && toDate ? { from: fromDate, to: toDate } : {}),
+      }));
       void refreshAllData();
     } catch (error) {
       toast.error(getErrorMessage(error, 'Could not recalculate trips.'));
@@ -105,8 +115,20 @@ export function LiveProcessingPipeline({ activeImport }: { activeImport: ActiveI
   return (
     <SectionCard title="Processing pipeline">
       <section className="mb-5 space-y-3 border-b border-border pb-5">
-        <p className="text-sm text-muted-foreground">Rebuild trips from stored GPS across all vehicles and dates.</p>
-        <Button type="button" variant="outline" disabled={detecting || importing || starting || shouldStream}
+        <p className="text-sm text-muted-foreground">Rebuild trips from stored GPS across all vehicles. The selected UTC date range is applied to trip detection and toll calculation.</p>
+        <fieldset className="grid gap-3 sm:grid-cols-2">
+          <legend className="text-sm font-medium sm:col-span-2">Date range (UTC, optional)</legend>
+          <label className="space-y-1 text-sm">
+            <span className="text-muted-foreground">From</span>
+            <Input type="date" value={fromDate} max={toDate || undefined} onChange={(event) => setFromDate(event.target.value)} />
+          </label>
+          <label className="space-y-1 text-sm">
+            <span className="text-muted-foreground">To</span>
+            <Input type="date" value={toDate} min={fromDate || undefined} onChange={(event) => setToDate(event.target.value)} />
+          </label>
+          {invalidDateRange && <p className="text-sm text-soft-pink-foreground sm:col-span-2">Choose both dates and make sure the start is not after the end.</p>}
+        </fieldset>
+        <Button type="button" variant="outline" disabled={detecting || importing || starting || shouldStream || invalidDateRange}
           onClick={() => void recalculateTrips()}>
           {detecting && <LoaderCircle aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />}
           {detecting ? 'Recalculating trips…' : 'Recalculate all trips'}
@@ -150,7 +172,7 @@ export function LiveProcessingPipeline({ activeImport }: { activeImport: ActiveI
             </fieldset>}
           </DataState>
         )}
-        <Button type="submit" disabled={detecting || starting || (scope === 'selected' && (!selection.length || selection.length > 50))}>
+        <Button type="submit" disabled={detecting || starting || invalidDateRange || (scope === 'selected' && (!selection.length || selection.length > 50))}>
           {starting && <LoaderCircle aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />}
           {starting ? 'Queuing…' : 'Calculate tolls'}
         </Button>
@@ -174,7 +196,8 @@ export function LiveProcessingPipeline({ activeImport }: { activeImport: ActiveI
               {rows.map((job) => (
                 <li key={job.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
                   <div className="min-w-0 text-sm">
-                    <p className="break-words font-medium">{job.vehicles === 'all' ? 'All vehicles' : job.vehicles}</p>
+                    <p className="break-words font-medium">{job.vehicles === 'all' ? 'All vehicles' : job.vehicles}
+                      {job.from && job.to ? ` · ${job.from} to ${job.to}` : ''}</p>
                     <p className="text-muted-foreground">{formatInteger(job.processed)} / {formatInteger(job.total)} trips processed · {formatInteger(job.failed)} failed</p>
                     {job.phase === 'checking_boundaries' && (
                       <p className="text-muted-foreground">

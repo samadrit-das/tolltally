@@ -99,7 +99,8 @@ pub async fn create(
     }
     let id = ObjectId::new();
     jobs.insert_one(doc! {
-            "_id": id, "filter": filter, "vehicles": request.vehicles, "status": "queued",
+            "_id": id, "filter": filter, "vehicles": request.vehicles,
+            "from": request.from, "to": request.to, "status": "queued",
             "total": total, "created_at": DateTime::now(),
         })
         .await
@@ -389,7 +390,7 @@ async fn job_history(db: &Database) -> Result<Vec<Value>, Error> {
                     "tolls_saved": {"$sum": "$toll_count"},
                     "failed": {"$sum": {"$cond": [{"$eq": ["$status", "failed"]}, 1, 0]}}}}]
             }},
-            doc! {"$project": {"vehicles": 1, "status": 1, "total": 1, "phase": 1, "reason": 1,
+            doc! {"$project": {"vehicles": 1, "from": 1, "to": 1, "status": 1, "total": 1, "phase": 1, "reason": 1,
                 "vehicle_total": 1, "vehicles_checked": {"$toLong": {"$size": {"$ifNull": ["$guarded_vehicles", []]}}},
                 "processed": {"$toLong": {"$ifNull": [{"$first": "$counts.processed"}, 0]}},
                 "tolls_saved": {"$toLong": {"$ifNull": [{"$first": "$counts.tolls_saved"}, 0]}},
@@ -408,6 +409,7 @@ async fn job_history(db: &Database) -> Result<Vec<Value>, Error> {
             phase => phase,
         };
         output.push(json!({"id": id.to_hex(), "status": job.get_str("status").ok(), "vehicles": job.get_str("vehicles").ok(),
+            "from": job.get_str("from").ok(), "to": job.get_str("to").ok(),
             "total": job.get_i64("total").unwrap_or_default(), "processed": job.get_i64("processed").unwrap_or_default(),
             "phase": phase, "reason": job.get_str("reason").ok(),
             "vehicle_total": vehicle_total, "vehicles_checked": vehicles_checked,
