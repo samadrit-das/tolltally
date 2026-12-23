@@ -11,7 +11,7 @@ import {
   type ApiImport, type ApiPage, type ApiSummary, type ApiToll, type ApiTrip, type ApiVehicle,
 } from './http-models';
 
-const BASE_URL = (process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:8080/api').replace(/\/+$/, '');
+export const BASE_URL = (process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:8080/api').replace(/\/+$/, '');
 type Scope = DateFilters & { vehicleId?: string };
 type ImportKind = 'vehicles' | 'gps';
 export interface ActiveImport {
@@ -27,7 +27,7 @@ export interface ActiveImport {
 }
 type QueryValue = string | number | boolean | null | undefined;
 
-function pathWithQuery(path: string, params: Record<string, QueryValue>): string {
+export function pathWithQuery(path: string, params: Record<string, QueryValue>): string {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
     if (value !== undefined && value !== null && value !== '') query.set(key, String(value));
@@ -48,7 +48,7 @@ async function response(path: string, init?: RequestInit): Promise<Response> {
   return result;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response(path, init)).json() as Promise<T>;
 }
 

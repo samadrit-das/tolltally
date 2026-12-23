@@ -1,0 +1,35 @@
+{
+  "reinterpret_utc": true,
+  "agencies": {
+    "CTRMA": "America/Chicago",
+    "DelDOT": "America/New_York",
+    "DRBA": "America/New_York",
+    "DRJTBC": "America/New_York",
+    "DRPA": "America/New_York",
+    "FDOT": "America/New_York",
+    "HCTRA": "America/Chicago",
+    "ILTOLL": "America/Chicago",
+    "KTA": "America/Chicago",
+    "MdTA": "America/New_York",
+    "MDX": "America/New_York",
+    "NCTA": "America/New_York",
+    "NJTP": "America/New_York",
+    "NTTA": "America/Chicago",
+    "NYSTA": "America/New_York",
+    "OTA": "America/Chicago",
+    "OTC": "America/New_York",
+    "PANYNJ": "America/New_York",
+    "PTC": "America/New_York",
+    "RIVERLIN": "America/New_York",
+    "SCNT": "America/New_York",
+    "THEA": "America/New_York",
+    "VDOT": "America/New_York",
+    "WVPEDTA": "America/New_York"
+  },
+  "plazas": {
+    "ITRCC": {
+      "EPT": "America/Indiana/Indianapolis",
+      "VAL": "America/Chicago"
+    }
+  }
+}

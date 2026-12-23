@@ -1,0 +1,426 @@
+import csv
+import sys
+import unittest
+from datetime import datetime, timezone, timedelta
+from decimal import Decimal
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from openpyxl import load_workbook
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT))
+from reconciliation.status_classifier import reconcile, delta
+from trip_processing.trip_adapter import engine_module, reconstruct
+from trip_processing.trip_processor import process_trips
+from toll_processing.toll_calculator import detect_toll_events, price_trip
+from quality.data_quality import QualityLog
+from ingestion.invoice_ingestion import load_invoice_records, load_invoice_timezones
+from reporting.excel_report import generate, generate_csv
+
+class PipelineTests(unittest.TestCase):
+    def test_mongo_auto_discovers_invoice_collection_with_fleets_headers(self):
+        from unittest.mock import MagicMock
+        from database.mongodb import Store
+
+        gps = MagicMock()
+        gps.find.return_value.limit.return_value = [{"unit": "1027", "latitude": 30.0}]
+        invoices = MagicMock()
+        invoices.find.return_value.limit.return_value = [
+            {"Txn ID": "1234", "Tag/Plate ID": "00127", "Tolls paid": "2.50"},
+        ]
+        invoices.estimated_document_count.return_value = 1
+        db = MagicMock()
+        db.list_collection_names.return_value = ["gps_points", "tollmatch_invoices_raw"]
+        db.__getitem__.side_effect = {"gps_points": gps, "tollmatch_invoices_raw": invoices}.__getitem__
+        client = MagicMock()
+        client.__getitem__.return_value = db
+        client.list_database_names.return_value = ["tollmatch"]
+
+        self.assertEqual(Store.discover_invoice_collection(client, "tollmatch"),
+                         ("tollmatch", "tollmatch_invoices_raw", 1, ["Txn ID", "Tag/Plate ID", "Tolls paid"]))
+
+    def test_october_invoice_profile_reinterprets_clock_and_preserves_real_offsets(self):
+        rules = load_invoice_timezones(ROOT / "ingestion" / "october_invoice_timezones.json")
+        rows = [
+            {"agency": "HCTRA", "toll_timestamp": "2025-10-09T22:15:27Z"},
+            {"agency": "NCTA", "toll_timestamp": "2025-10-09T22:15:27Z"},
+            {"agency": "HCTRA", "toll_timestamp": "2025-11-10T22:15:27"},
+            {"agency": "HCTRA", "toll_timestamp": "2025-10-09T22:15:27-04:00"},
+            {"agency": "ITRCC", "entry_plaza": "VAL", "toll_timestamp": "2025-10-09T22:15:27Z"},
+            {"agency": "ITRCC", "entry_plaza": "EPT", "toll_timestamp": "2025-10-09T22:15:27Z"},
+            {"agency": "unmapped", "toll_timestamp": "2025-10-09T22:15:27Z"},
+        ]
+        parsed, _ = load_invoice_records(rows, QualityLog("run"),
+                                         headers=["agency","entry_plaza","toll_timestamp"], timezones=rules)
+        self.assertEqual([row["toll_timestamp"].isoformat() if row["toll_timestamp"] else None for row in parsed], [
+            "2025-10-10T03:15:27+00:00", "2025-10-10T02:15:27+00:00",
+            "2025-11-11T04:15:27+00:00", "2025-10-10T02:15:27+00:00",
+            "2025-10-10T03:15:27+00:00", "2025-10-10T02:15:27+00:00", None,
+        ])
+        reparsed, _ = load_invoice_records(parsed[:1], QualityLog("run"), timezones=rules)
+        self.assertEqual(reparsed[0]["toll_timestamp"], parsed[0]["toll_timestamp"])
+
+    def test_tollguru_receives_five_axles_and_ticket_exit_time_is_retained(self):
+        from unittest.mock import patch
+        engine = engine_module()
+        reply = {"ok": True, "response": {"route": {"tolls": [{
+            "type": "ticketSystem2", "tagCost": 12.50,
+            "start": {"name": "Entry", "timestamp_formatted": "2025-10-10T03:10:00Z"},
+            "end": {"id": 7, "name": "Exit", "timestamp_formatted": "2025-10-10T03:15:27Z"},
+        }]}}}
+        with patch.dict(sys.modules, {"trip_engine": engine}), patch.object(engine, "send_tollguru", return_value=reply) as send:
+            events, status = price_trip({"vehicle_id": "1027", "trip_id": "trip", "tollguru_type": "5AxlesTruck",
+                                         "gps_points": [{"latitude": 30, "longitude": -98, "timestamp": "2025-10-10T03:10:00Z"}]},
+                                        "run", "unused", "unused")
+        self.assertEqual(send.call_args.args[1], "5AxlesTruck")
+        self.assertEqual(status["status"], "completed")
+        self.assertEqual(events[0]["timestamp"], datetime(2025, 10, 10, 3, 15, 27, tzinfo=timezone.utc))
+        self.assertEqual((events[0]["entry_plaza"], events[0]["exit_plaza"]), ("Entry", "Exit"))
+
+    def test_fleets_invoice_fields_and_reconciliation_csv(self):
+        raw = {"Txn ID": "1234", "Tag/Plate ID": "00127", "Unit": "1027",
+               "Tolls paid": "2.50", "Expected": "2.00", "Entry": "Gate A",
+               "Exit": "Gate B", "Entry time": "2025-08-18T17:00:00Z",
+               "Exit time": "2025-08-18T17:10:00Z", "Post date": "2025-08-20"}
+        invoices, stats = load_invoice_records([raw], QualityLog("run"))
+        invoice = invoices[0]
+        self.assertEqual(stats["invalid_rows"], 0)
+        self.assertEqual(invoice["transaction_id"], "1234")
+        self.assertEqual(invoice["tag_no"], "00127")
+        self.assertEqual(invoice["toll_timestamp"], datetime(2025, 8, 18, 17, 10, tzinfo=timezone.utc))
+        self.assertEqual((invoice["entry_plaza"], invoice["exit_plaza"]), ("Gate A", "Gate B"))
+        rows, _ = reconcile(invoices, [], [], [], "run")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "reconciliation.csv"
+            generate_csv(path, rows)
+            with path.open(newline="", encoding="utf-8") as stream:
+                row, = csv.DictReader(stream)
+            self.assertEqual(row["billed_amount"], "2.50")
+            self.assertEqual(row["toll_timestamp"], "2025-08-18T17:10:00+00:00")
+            self.assertEqual(row["status"], "No GPS")
+            self.assertEqual(row["delta"], "")
+
+    def test_excel_export_writes_timezone_aware_timestamps_as_utc(self):
+        timestamp = datetime(2026, 1, 2, 1, 30, tzinfo=timezone(timedelta(hours=2)))
+        expected = datetime(2026, 1, 1, 23, 30)
+        invoice = {"status": "Matched", "toll_timestamp": timestamp}
+        event = {"timestamp": timestamp}
+        issue = {"processing_timestamp": timestamp}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "report.xlsx"
+            generate(path, [invoice], [event], {}, [], {"quality_rows": [issue]})
+            workbook = load_workbook(path)
+            try:
+                self.assertEqual(workbook["Reconciliation"]["F2"].value, expected)
+                self.assertEqual(workbook["Unbilled Tolls"]["A2"].value, expected)
+                self.assertEqual(workbook["Data Quality"]["A4"].value, expected)
+                self.assertEqual(event["timestamp"], timestamp)
+            finally:
+                workbook.close()
+
+    def test_trip_adapter_calls_existing_segmentation(self):
+        engine=engine_module(); points=[]
+        start=datetime(2026,1,1,23,50,tzinfo=timezone.utc)
+        for i in range(4):
+            points.append({"vehicle_id":"u1","latitude":37.0,"longitude":-122+i*.01,
+                           "timestamp":(start+timedelta(minutes=10*i)).isoformat()})
+        raw,cleaning=engine.clean_points(points,"u1")
+        expected=engine.split_vehicle(raw,"u1",{"vehicle_type":"5AxlesTruck"},[],min_trip_km=1.0)["trips"]
+        actual=reconstruct({"u1":points})
+        self.assertEqual([x["trip_id"] for x in actual],[x["trip_id"] for x in expected])
+        self.assertEqual(actual[0]["tollguru_type"], "5AxlesTruck")
+        self.assertEqual(reconstruct({"u1": points}, {"u1": {"vehicle_type": "4AxlesTruck"}})[0]["tollguru_type"], "4AxlesTruck")
+        self.assertTrue(actual[0]["start"].startswith("2026-01-01T23"))
+        self.assertTrue(actual[0]["end"].startswith("2026-01-02T00"))
+
+    def test_gap_quality_does_not_change_trip_engine_segmentation(self):
+        start=datetime(2026,1,1,tzinfo=timezone.utc)
+        grouped={"u1":[{"vehicle_id":"u1","latitude":37,"longitude":-122+i*.01,"timestamp":(start+timedelta(minutes=10*i)).isoformat()} for i in range(3)]}
+        q=QualityLog("r"); trips,gaps=process_trips(grouped,{"u1":{"vehicle_type":"3AxlesTruck"}},"r",q,5)
+        self.assertEqual(len(trips),1); self.assertEqual(len(gaps),2)
+
+    def test_plaza_radius_detector_requires_configured_zone(self):
+        points=[{"latitude":37,"longitude":-122,"timestamp":"2026-01-01T00:00:00Z"}]
+        zones=[{"plaza_id":"p","plaza_name":"Gate","location":{"latitude":37,"longitude":-122},"radius_m":100}]
+        self.assertEqual(detect_toll_events(points,zones)[0]["plaza_id"],"p")
+        self.assertEqual(detect_toll_events(points,[]),[])
+
+    def test_invoice_toll_date_and_duplicate_delta(self):
+        t=datetime(2026,1,2,tzinfo=timezone.utc)
+        event={"event_id":"e","unit_id":"u","timestamp":t.isoformat(),"plaza_name":"Gate","amount":Decimal("2.50"),"trip_id":"trip"}
+        base={"unit":"u","toll_timestamp":t,"amount":Decimal("2.50"),"entry_plaza":"Gate","exit_plaza":None}
+        invs=[dict(base,record_id="1",source_index=0,transaction_id="a"),dict(base,record_id="2",source_index=1,transaction_id="b")]
+        rows,unbilled=reconcile(invs,[event],[],[],"r")
+        self.assertEqual([r["status"] for r in rows],["Matched","Duplicate"])
+        self.assertEqual(rows[1]["delta"],Decimal("2.50")); self.assertEqual(unbilled,[])
+
+    def test_gap_transaction_is_no_gps_not_misread(self):
+        t=datetime(2026,1,2,tzinfo=timezone.utc)
+        inv={"record_id":"1","source_index":0,"transaction_id":"a","unit":"u","tag_no":"tag",
+             "toll_timestamp":t,"amount":Decimal("5"),"entry_plaza":"Unknown Gate","exit_plaza":None}
+        gap={"unit_id":"u","previous_timestamp":t-timedelta(minutes=5),"next_timestamp":t+timedelta(minutes=5)}
+        rows,_=reconcile([inv],[],[{"unit_id":"u","vehicle_id":"u","start":t-timedelta(days=1),"end":t+timedelta(days=1)}],[gap],"r")
+        self.assertEqual(rows[0]["status"],"No GPS")
+
+    def test_delta_rules(self):
+        self.assertEqual(delta("Matched",Decimal("4"),Decimal("3")),Decimal("1"))
+        self.assertEqual(delta("No GPS",Decimal("4"),None),None)
+
+    def test_reconcile_reports_progress(self):
+        t=datetime(2026,1,2,tzinfo=timezone.utc)
+        event={"event_id":"e1","unit_id":"u1","timestamp":t.isoformat(),"plaza_name":"Gate","amount":Decimal("3.00"),"trip_id":"t1"}
+        inv={"record_id":"r1","source_index":0,"transaction_id":"tx1","unit":"u1","tag_no":"tag",
+             "toll_timestamp":t,"amount":Decimal("3.00"),"entry_plaza":"Gate","exit_plaza":None}
+        updates=[]
+        reconcile([inv],[event],[{"trip_id":"t1","vehicle_id":"u1"}],[],"run1",progress=lambda d,tot: updates.append((d,tot)))
+        self.assertEqual(updates,[(1,1)])
+
+    def test_main_runs_gps_trips_save_pricing_then_invoice_match(self):
+        from unittest.mock import patch
+        import main as tm_main
+        call_order=[]
+        t=datetime(2026,1,2,10,0,tzinfo=timezone.utc)
+        unit_summaries=[{"unit_id":"u1","raw_ids":["u1"],"gps_point_count":2,
+                         "first_gps_timestamp":t,"last_gps_timestamp":t+timedelta(minutes=10),"gps_name":None}]
+        field_map={"unit":"vehicle_id","latitude":"latitude","longitude":"longitude","gps_timestamp":"timestamp"}
+        vehicle_source=[{"vehicle_id":"u1","vehicle_name":"Truck 101","vehicle_type":"3AxlesTruck"}]
+        invoice_batches=[[{"_id":"i1","transaction_id":"tx1","unit":"u1","tag_no":"tag1","amount":"2.50","toll_datetime":t.isoformat(),"entry_plaza":"Gate"}]]
+        fake_trip={"trip_id":"trip1","vehicle_id":"u1","start":t.isoformat(),"end":(t+timedelta(minutes=10)).isoformat(),
+                   "distance_km":1.5,"vehicle_class":"truck3plus","tollguru_type":"3AxlesTruck",
+                   "engine_warnings":[],"gps_points":[{"latitude":37.0,"longitude":-122.0,"timestamp":t.isoformat()}]}
+        fake_event={"run_id":"test_run","event_id":"trip1:event:0","trip_id":"trip1","unit_id":"u1",
+                    "plaza_name":"Gate","timestamp":t,"amount":Decimal("2.50")}
+
+        class FakeStore:
+            def __init__(self,_uri,_db):
+                self.saved_units=None
+                self.saved_gps_copy=None
+                self.saved_unit_trips=[]
+                self.saved_pricing_stage=None
+                self.saved_rec_batches=[]
+                self.final_rec=None
+            def update_run(self,_run_id,doc): call_order.append(f"update_run:{doc['stage']}")
+            def save_units_stage(self,_run_id,unit_docs,gps_rows,run_doc,progress=None,clear_gps=True):
+                call_order.append("save_units_stage")
+                self.saved_units=unit_docs
+                self.saved_gps_copy=gps_rows
+                self.clear_gps=clear_gps
+                if progress: progress(len(unit_docs)+len(gps_rows),len(unit_docs)+len(gps_rows))
+                self.assert_stage=run_doc["stage"]
+            def save_unit_trips(self,_run_id,unit_doc,trip_docs,_gaps,_q,run_doc):
+                call_order.append("save_unit_trips")
+                self.saved_unit_trips.append((unit_doc,trip_docs,run_doc.get("trip_progress")))
+            def save_pricing_stage(self,_run_id,trip_docs,events,_resps,_q,run_doc,progress=None):
+                call_order.append("save_pricing_stage")
+                self.saved_pricing_stage=(trip_docs,events,run_doc["stage"])
+                if progress: progress(len(trip_docs),len(trip_docs))
+            def prepare_reconciliation_stage(self,_run_id,_run_doc,clear_invoices=True):
+                call_order.append("prepare_reconciliation_stage")
+                self.clear_invoices=clear_invoices
+            def save_reconciliation_batch(self,_run_id,invs,rec):
+                call_order.append("save_reconciliation_batch")
+                self.saved_rec_batches.append((invs,rec))
+            def finalize_reconciliation_stage(self,_run_id,unbilled,_q,run_doc):
+                call_order.append("finalize_reconciliation_stage")
+                self.final_rec=(unbilled,run_doc["status"])
+            def reconciliation_for_run(self,_run_id):
+                return [r for _invs,recs in self.saved_rec_batches for r in recs]
+            def quality_for_run(self,_run_id): return []
+            def close(self): call_order.append("close")
+            detect_units_from_mongo=staticmethod(lambda *a,**k: (unit_summaries,field_map,vehicle_source,2))
+            discover_invoice_collection=staticmethod(lambda *a,**k: ("tollmatch","tollmatch_invoices_raw",1,["transaction_id","unit","tag_no","amount","toll_datetime","entry_plaza"]))
+            invoice_vehicle_classes=staticmethod(lambda *a,**k: {})
+            compute_mongo_run_id=staticmethod(lambda *a,**k: "test_run")
+            has_unit_index=staticmethod(lambda *a,**k: True)
+            iter_unit_gps_batches=staticmethod(lambda *a,**k: iter([]))
+            iter_invoice_batches=staticmethod(lambda *a,**k: iter(invoice_batches))
+
+        holder={}
+        def make_store(*a):
+            s=FakeStore(*a); holder["store"]=s; return s
+        class FakeClient:
+            def __init__(self,*a,**k): pass
+            def close(self): pass
+        def fake_process(*a,**k):
+            call_order.append(f"process_trips:w{k.get('workers')}:stream={k.get('gps_loader') is not None}")
+            on_unit=k.get("on_unit_complete")
+            if on_unit:
+                on_unit("u1",[dict(fake_trip)],[],"completed",None,{"units_done":1,"units_left":0,"total_units":1,"trips":1,"gaps":0,"distance_km":1.5,"skipped_units":0,"failed_units":0,"unit_distance_km":1.5})
+            return [dict(fake_trip)],[]
+        def fake_price(trips,*a,**k):
+            call_order.append("price_trips")
+            trips[0]["tollguru"]={"status":"completed","reason":None,"trip_total":None,"raw_response":{"ok":True}}
+            return [[fake_event]],[{"trip_id":"trip1","status":"completed","reason":None}]
+        def fake_report(out,*a,**k):
+            call_order.append("report"); return str(out)
+
+        store_cls=type("S",(),{
+            "__new__":lambda cls,*a: make_store(*a),
+            "detect_units_from_mongo":FakeStore.detect_units_from_mongo,
+            "discover_invoice_collection":FakeStore.discover_invoice_collection,
+            "invoice_vehicle_classes":FakeStore.invoice_vehicle_classes,
+            "compute_mongo_run_id":FakeStore.compute_mongo_run_id,
+            "has_unit_index":FakeStore.has_unit_index,
+            "iter_unit_gps_batches":FakeStore.iter_unit_gps_batches,
+            "iter_invoice_batches":FakeStore.iter_invoice_batches,
+        })
+        with patch.object(tm_main,"MongoClient",FakeClient), \
+             patch.object(tm_main,"Store",store_cls), \
+             patch.object(tm_main,"process_trips",side_effect=fake_process), \
+             patch.object(tm_main,"price_trips_parallel",side_effect=fake_price), \
+             patch.object(tm_main,"generate_csv",side_effect=lambda out,*args: str(out)), \
+             patch.object(tm_main,"generate",side_effect=fake_report):
+            tm_main.main(["--run-id","test_run"])
+
+        self.assertEqual(call_order,[
+            "save_units_stage","process_trips:w4:stream=True","save_unit_trips","update_run:trips_saved",
+            "price_trips","save_pricing_stage","prepare_reconciliation_stage","save_reconciliation_batch",
+            "finalize_reconciliation_stage","report","close"
+        ])
+        s=holder["store"]
+        self.assertEqual(s.saved_gps_copy,[])
+        self.assertFalse(s.clear_gps)
+        self.assertFalse(s.clear_invoices)
+        self.assertEqual(s.saved_rec_batches[0][0],[])
+        self.assertEqual(s.saved_units[0]["unit_id"],"u1")
+        self.assertEqual(s.saved_units[0]["unit_name"],"Truck 101")
+        self.assertEqual(s.saved_units[0]["trip_status"],"pending")
+        self.assertEqual(s.saved_unit_trips[0][0]["trip_status"],"completed")
+        self.assertEqual(s.saved_unit_trips[0][1][0]["pricing_status"],"pending")
+        self.assertEqual(s.saved_unit_trips[0][1][0]["gps_points_ref"]["collection"],"tollmatch_gps_raw")
+        self.assertIsNone(s.saved_unit_trips[0][1][0]["calculated_cost"])
+        self.assertEqual(s.saved_pricing_stage[0][0]["pricing_status"],"completed")
+        self.assertEqual(s.saved_pricing_stage[0][0]["calculated_cost"],Decimal("2.50"))
+        self.assertEqual(s.saved_rec_batches[0][1][0]["status"],"Matched")
+        self.assertEqual(s.final_rec[0],[])
+        self.assertEqual(s.final_rec[1],"completed")
+
+    def test_normalize_gps_batches_filters_and_deduplicates(self):
+        from ingestion.gps_ingestion import normalize_gps_batches
+        t=datetime(2026,1,2,10,0,tzinfo=timezone.utc)
+        q=QualityLog("r")
+        fmap={"unit":"vehicle_id","latitude":"lat","longitude":"lon","gps_timestamp":"ts"}
+        batches=[
+            [
+                {"_id":1,"vehicle_id":"u1","lat":37.0,"lon":-122.0,"ts":t},
+                {"_id":2,"vehicle_id":"u1","lat":37.0,"lon":-122.0,"ts":t},  # duplicate
+                {"_id":3,"vehicle_id":"u1","lat":0.0,"lon":0.0,"ts":t+timedelta(minutes=5)},  # invalid coord
+            ],
+            [
+                {"_id":4,"vehicle_id":"u1","lat":37.02,"lon":-122.02,"ts":"bad-time"},  # invalid ts
+                {"_id":5,"vehicle_id":"u1","lat":37.01,"lon":-122.01,"ts":t+timedelta(minutes=10)},
+            ],
+        ]
+        pts,stats=normalize_gps_batches(batches,"u1",q,field_map=fmap,now=t+timedelta(hours=1))
+        self.assertEqual(len(pts),2)
+        self.assertEqual(stats,{"received":5,"valid":2,"invalid":2,"duplicates":1})
+
+    def test_process_trips_streams_gps_via_loader(self):
+        start=datetime(2026,1,1,tzinfo=timezone.utc)
+        loaded_units=[]
+        def loader(unit_id,_local_q):
+            loaded_units.append(unit_id)
+            pts=[{"vehicle_id":unit_id,"latitude":37,"longitude":-122+j*.01,"timestamp":(start+timedelta(minutes=10*j)).isoformat()} for j in range(3)]
+            return pts,{"received":3,"valid":3}
+        q=QualityLog("r")
+        configs={"u1":{"vehicle_type":"3AxlesTruck"},"u2":{"vehicle_type":"3AxlesTruck"}}
+        trips,gaps=process_trips({},configs,"r",q,5,workers=4,units_list=["u1","u2"],
+                                unit_point_counts={"u1":3,"u2":3},gps_loader=loader)
+        self.assertEqual(sorted(loaded_units),["u1","u2"])
+        self.assertEqual(len(trips),2)
+        self.assertEqual(len(gaps),4)
+
+    def test_reconcile_shared_used_set_detects_cross_batch_duplicates(self):
+        from reconciliation.status_classifier import build_reconcile_index
+        t=datetime(2026,1,2,tzinfo=timezone.utc)
+        event={"event_id":"e1","unit_id":"u1","timestamp":t.isoformat(),"plaza_name":"Gate","amount":Decimal("2.50"),"trip_id":"t1"}
+        events=[event,{"event_id":"e2","unit_id":"u1","timestamp":(t+timedelta(hours=3)).isoformat(),"plaza_name":"Other","amount":Decimal("4.00"),"trip_id":"t2"}]
+        base={"unit":"u1","toll_timestamp":t,"amount":Decimal("2.50"),"entry_plaza":"Gate","exit_plaza":None}
+        used=set()
+        idx=build_reconcile_index(events,[{"trip_id":"t1","vehicle_id":"u1"}])
+        r1,_=reconcile([dict(base,record_id="1",source_index=0,transaction_id="a")],events,[],[],"r",used=used,return_unbilled=False,index=idx)
+        r2,_=reconcile([dict(base,record_id="2",source_index=1,transaction_id="b")],events,[],[],"r",used=used,return_unbilled=False,index=idx)
+        self.assertEqual(r1[0]["status"],"Matched")
+        self.assertEqual(r2[0]["status"],"Duplicate")
+        unbilled=[e for e in events if e["event_id"] not in used]
+        self.assertEqual([e["event_id"] for e in unbilled],["e2"])
+
+    def test_detect_units_extracts_names_and_ids(self):
+        import main as tm_main
+        grouped={
+            "u1":[{"timestamp":"2026-01-01T00:00:00+00:00"},{"timestamp":"2026-01-01T01:00:00+00:00"}],
+            "u2":[{"timestamp":"2026-01-01T02:00:00+00:00"}],
+            "u3":[{"timestamp":"2026-01-01T03:00:00+00:00"}],
+        }
+        gps_rows=[{"unit":"u2","plate":"TX-202"}]
+        configs={"u1":{"vehicle_name":"Truck Alpha","vehicle_type":"3AxlesTruck"}}
+        docs=tm_main.detect_units(grouped,gps_rows,configs,"r1")
+        by_id={d["unit_id"]:d for d in docs}
+        self.assertEqual(by_id["u1"]["unit_name"],"Truck Alpha")
+        self.assertEqual(by_id["u1"]["gps_point_count"],2)
+        self.assertEqual(by_id["u2"]["unit_name"],"TX-202")
+        self.assertEqual(by_id["u3"]["unit_name"],"u3")
+        self.assertTrue(all(d["trip_status"]=="pending" for d in docs))
+
+    def test_process_trips_parallel_4_workers_saves_each_vehicle(self):
+        start=datetime(2026,1,1,tzinfo=timezone.utc)
+        grouped={
+            f"u{i}":[{"vehicle_id":f"u{i}","latitude":37,"longitude":-122+j*.01,"timestamp":(start+timedelta(minutes=10*j)).isoformat()} for j in range(3)]
+            for i in range(1,6)
+        }
+        configs={f"u{i}":{"vehicle_type":"3AxlesTruck"} for i in range(1,5)}
+        names={f"u{i}":f"Truck {i}" for i in range(1,6)}
+        q=QualityLog("r")
+        saved=[]
+        def on_unit(unit_id,unit_trips,unit_gaps,status,error,snap):
+            saved.append((unit_id,len(unit_trips),len(unit_gaps),status,snap["units_done"],snap["units_left"]))
+        trips,gaps=process_trips(grouped,configs,"r",q,5,workers=4,unit_names=names,on_unit_complete=on_unit)
+        self.assertEqual(len(saved),5)
+        self.assertEqual([x[4] for x in saved],[1,2,3,4,5])
+        self.assertEqual([x[5] for x in saved],[4,3,2,1,0])
+        self.assertEqual(sum(1 for x in saved if x[3]=="skipped"),0)
+        self.assertEqual(len(trips),5)
+        self.assertEqual([t["vehicle_id"] for t in trips],["u1","u2","u3","u4","u5"])
+        self.assertEqual(len(gaps),10)
+
+    def test_process_trips_vehicle_batches_emit_stats(self):
+        start=datetime(2026,1,1,tzinfo=timezone.utc)
+        grouped={
+            "u1":[{"vehicle_id":"u1","latitude":37,"longitude":-122+i*.01,"timestamp":(start+timedelta(minutes=10*i)).isoformat()} for i in range(3)],
+            "u2":[{"vehicle_id":"u2","latitude":37,"longitude":-122+i*.01,"timestamp":(start+timedelta(minutes=10*i)).isoformat()} for i in range(3)],
+            "u3":[{"vehicle_id":"u3","latitude":37,"longitude":-122+i*.01,"timestamp":(start+timedelta(minutes=10*i)).isoformat()} for i in range(3)],
+        }
+        configs={"u1":{"vehicle_type":"3AxlesTruck"},"u2":{"vehicle_type":"3AxlesTruck"}}
+        q=QualityLog("r")
+        seen=[]
+        def on_batch(idx,total,units,batch_trips,batch_gaps,stats):
+            seen.append((idx,total,list(units),len(batch_trips),len(batch_gaps),stats))
+        trips,gaps=process_trips(grouped,configs,"r",q,5,batch_size=2,on_batch=on_batch)
+        self.assertEqual(len(seen),2)
+        self.assertEqual(seen[0][0:3],(1,2,["u1","u2"]))
+        self.assertEqual(seen[0][3],2)
+        self.assertEqual(seen[0][4],4)
+        self.assertEqual(seen[0][5]["units_done"],2)
+        self.assertEqual(seen[0][5]["skipped_units"],0)
+        self.assertEqual(seen[1][0:3],(2,2,["u3"]))
+        self.assertEqual(seen[1][3],1)
+        self.assertEqual(seen[1][5]["batch_skipped"],0)
+        self.assertEqual(seen[1][5]["skipped_units"],0)
+        self.assertEqual(seen[1][5]["units_done"],3)
+        self.assertEqual(seen[1][5]["total_units"],3)
+        self.assertEqual(len(trips),3)
+        self.assertEqual(len(gaps),6)
+
+    def test_build_trip_docs_zero_toll_vs_missing_price(self):
+        import main as tm_main
+        base={"trip_id":"t1","vehicle_id":"u1","start":"2026-01-01T00:00:00Z","end":"2026-01-01T01:00:00Z","gps_points":[],"engine_warnings":[]}
+        pending=tm_main.build_trip_docs([dict(base)],"r1")[0]
+        self.assertEqual(pending["pricing_status"],"pending")
+        self.assertIsNone(pending["calculated_cost"])
+        zero=tm_main.build_trip_docs([dict(base,tollguru={"status":"completed","reason":None})],"r1",{"t1":[]})[0]
+        self.assertEqual(zero["calculated_cost"],Decimal(0))
+        missing=tm_main.build_trip_docs([dict(base,tollguru={"status":"completed","reason":None})],"r1",{"t1":[{"amount":None}]})[0]
+        self.assertIsNone(missing["calculated_cost"])
+
+if __name__=="__main__": unittest.main()

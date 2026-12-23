@@ -7,8 +7,8 @@ import type { GpsGap, GpsPoint, TollTransaction } from '@/types';
 
 interface TripRouteMapProps {
   route: GpsPoint[];
-  gaps: GpsGap[];
-  tolls: TollTransaction[];
+  gaps: (GpsGap & { possibleMissedToll?: boolean })[];
+  tolls: Pick<TollTransaction, 'lat' | 'lng' | 'facilityName' | 'calculatedToll' | 'currency'>[];
 }
 
 export function TripRouteMap({ route, gaps, tolls }: TripRouteMapProps) {
@@ -73,6 +73,13 @@ export function TripRouteMap({ route, gaps, tolls }: TripRouteMapProps) {
           .bindTooltip(tooltip)
           .addTo(map);
         bounds.extend([toll.lat, toll.lng]);
+      }
+
+      for (const gap of gaps.filter((item) => item.possibleMissedToll)) {
+        L.circleMarker([gap.to.lat, gap.to.lng], { radius: 8, color: '#c2364f', fillOpacity: 0.8 })
+          .bindTooltip('GPS gap near a toll plaza')
+          .addTo(map);
+        bounds.extend([gap.to.lat, gap.to.lng]);
       }
 
       map.fitBounds(bounds, { padding: [28, 28], maxZoom: 16 });

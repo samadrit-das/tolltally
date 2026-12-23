@@ -13,6 +13,7 @@ pub use import_routes::recover_interrupted as recover_interrupted_imports;
 mod toll_routes;
 mod ticket_splitting;
 mod trip_tolls;
+mod tollmatch;
 mod vehicle_settings;
 
 use axum::{
@@ -53,7 +54,8 @@ pub fn app(db: Database) -> Router {
         .route("/exports/trips", get(dashboard::export_trips))
         .route("/exports/tolls", get(dashboard::export_tolls))
         .route("/exports/daily-summary", get(dashboard::export_daily))
-        .route("/processing/status", get(dashboard::status));
+        .route("/processing/status", get(dashboard::status))
+        .merge(tollmatch::routes());
     let vehicle_uploads = Router::new()
         .route("/imports/vehicles", post(import_routes::upload_vehicles))
         .route(

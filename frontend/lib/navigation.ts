@@ -4,6 +4,7 @@ import {
   LayoutDashboard,
   Receipt,
   Route,
+  ScanLine,
   SlidersHorizontal,
   Search,
   Truck,
@@ -32,6 +33,13 @@ export const NAV_ITEMS: NavItem[] = [
     description: 'Calculated toll transactions across the fleet',
     icon: Receipt,
     usesDateRange: true,
+  },
+  {
+    href: '/tollmatch',
+    label: 'TollMatch',
+    description: 'Reconcile invoice charges with calculated tolls',
+    icon: ScanLine,
+    usesDateRange: false,
   },
   {
     href: '/trips',
