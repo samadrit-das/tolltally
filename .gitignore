@@ -38,7 +38,10 @@ data/
 *.jsonl
 
 # Generated outputs
-results/
+/results/*
+!/results/trips.csv
+!/results/tolls.csv
+!/results/daily_summary.csv
 *.log
 *.tmp
 
