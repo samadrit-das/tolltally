@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { DataState } from '@/components/shared/data-state';
 import { EmptyState, SectionCard, StatusBadge, type Tone } from '@/components/shared/ui-kit';
 import { Button } from '@/components/ui/button';
-import { useExpensiveRoads, useFlaggedTrips, useGpsHealth, useTolls, useTrips } from '@/hooks/use-tolltally';
+import { useExpensiveRoads, useFlaggedTrips, useGpsHealth, useTolls, useTrips, useVehicleConfig } from '@/hooks/use-tolltally';
 import { formatCurrency, formatDateTime, formatPercent } from '@/lib/format';
 import { isHttpMode } from '@/services/api';
 import type { GpsHealthReport, Severity } from '@/types';
@@ -65,6 +65,8 @@ function RecentTransactionsCard() {
 
 function RecentTripsCard() {
   const trips = useTrips({ pageSize: 5, sortBy: 'startTime', sortDir: 'desc' });
+  const vehicles = useVehicleConfig();
+  const names = new Map(vehicles.data?.map((vehicle) => [vehicle.id, vehicle.name]));
   return (
     <SectionCard
       title="Recent trips"
@@ -83,12 +85,12 @@ function RecentTripsCard() {
             <ul className="divide-y divide-border">
               {page.items.map((trip) => (
                 <li key={trip.id} className="py-3">
-                  <Link href={`/trips/${trip.id}`} className="block rounded-md hover:text-primary focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none">
-                    <p className="truncate text-sm font-medium">
+                  <Link href={`/trips/${encodeURIComponent(trip.id)}`} className="block rounded-md focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none">
+                    <p className="text-sm font-medium text-link hover:underline">
                       {trip.originName} → {trip.destinationName}
                     </p>
                     <p className="text-xs text-muted-foreground">
-                      {formatDateTime(trip.startTime)} · {formatCurrency(trip.tollCost, trip.currency, trip.costs)}
+                      {names.get(trip.vehicleId) ?? `Truck ending ${trip.vehicleId.slice(-4)}`} · {formatDateTime(trip.startTime)} · {formatCurrency(trip.tollCost, trip.currency, trip.costs)}
                     </p>
                   </Link>
                 </li>
@@ -103,6 +105,8 @@ function RecentTripsCard() {
 
 function FlaggedTripsCard() {
   const flagged = useFlaggedTrips();
+  const vehicles = useVehicleConfig();
+  const names = new Map(vehicles.data?.map((vehicle) => [vehicle.id, vehicle.name]));
   return (
     <SectionCard title={isHttpMode ? "Failed toll calculations" : "Flagged trips"} description="Trips that need review before totals are final.">
       <DataState data={flagged.data} error={flagged.error} onRetry={() => void flagged.mutate()} rows={3} loadingLabel="Loading flagged trips">
@@ -113,9 +117,9 @@ function FlaggedTripsCard() {
             <ul className="divide-y divide-border">
               {trips.slice(0, 5).map((trip) => (
                 <li key={trip.id} className="py-3">
-                  <Link href={`/trips/${trip.id}`} className="block rounded-md hover:text-primary focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none">
-                    <p className="truncate text-sm font-medium">{trip.originName} → {trip.destinationName}</p>
-                    <p className="text-xs text-muted-foreground">{trip.flagReason ?? 'Needs review'}</p>
+                  <Link href={`/trips/${encodeURIComponent(trip.id)}`} className="block rounded-md focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none">
+                    <p className="text-sm font-medium text-link hover:underline">{trip.originName} → {trip.destinationName}</p>
+                    <p className="text-xs text-muted-foreground">{names.get(trip.vehicleId) ?? `Truck ending ${trip.vehicleId.slice(-4)}`} · {trip.flagReason ?? 'Needs review'}</p>
                   </Link>
                 </li>
               ))}
@@ -171,6 +175,8 @@ function TopRoadsCard() {
 }
 
 function GpsHealthCard() {
+  const vehicles = useVehicleConfig();
+  const names = new Map(vehicles.data?.map((vehicle) => [vehicle.id, vehicle.name]));
   const health = useGpsHealth();
   return (
     <SectionCard title="GPS health" description="Vehicles with data gaps or invalid points.">
@@ -184,7 +190,7 @@ function GpsHealthCard() {
               {warnings.slice(0, 5).map((report) => (
                 <li key={report.vehicleId} className="space-y-1 py-3">
                   <div className="flex items-center justify-between gap-3">
-                    <span className="truncate text-sm font-medium">{report.vehicleName}</span>
+                    <span className="truncate text-sm font-medium">{names.get(report.vehicleId) ?? report.vehicleName}</span>
                     <StatusBadge tone={SEVERITY_TONE[report.severity]}>{report.issueType}</StatusBadge>
                   </div>
                   <p className="text-xs text-muted-foreground">{report.explanation}</p>

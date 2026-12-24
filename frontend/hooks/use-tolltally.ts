@@ -5,6 +5,7 @@ import { useDateRange } from '@/hooks/use-date-range';
 import { api, isHttpMode } from '@/services/api';
 import { getVehicleConfiguration } from '@/services/http-api';
 import type {
+  FleetSummary,
   TollFilters,
   TripFilters,
   TrendGranularity,
@@ -22,9 +23,13 @@ export function refreshAllData() {
   return mutate(() => true);
 }
 
-export function useFleetSummary() {
+export function useFleetSummary(initial?: FleetSummary) {
   const { filters } = useDateRange();
-  return useApiData(['fleet-summary', filters], () => api.getSummary(filters));
+  const fallbackData = !filters.from && !filters.to ? initial : undefined;
+  return useSWR(['fleet-summary', filters], () => api.getSummary(filters), {
+    fallbackData,
+    revalidateIfStale: !fallbackData,
+  });
 }
 
 export function useTollTrends(granularity: TrendGranularity) {

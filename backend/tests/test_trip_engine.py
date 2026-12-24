@@ -195,6 +195,63 @@ class TripEngineTests(unittest.TestCase):
         self.assertEqual(merged["bridge_calls"], 1)
         self.assertTrue(merged["merged_boundaries"][0]["protected"])
 
+    def test_long_stop_bridges_only_with_verified_crossing(self):
+        base = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        points = [Point("v", lat, -74, base + timedelta(minutes=minute)) for minute, lat in
+                  [(0, 40), (2, 40.007), (4, 40.014),
+                   (64, 40.015), (66, 40.022), (68, 40.029)]]
+        config = {"vehicle_type": "car"}
+        initial = split_vehicle(points, "v", config, [])
+        left, right = initial["trips"]
+        self.assertEqual(initial["boundary_decisions"][0]["decision"], "awaiting_pricing")
+
+        ticket = {"type": "ticket",
+                  "start": {"id": "entry", "timestamp": points[1].timestamp.isoformat()},
+                  "end": {"id": "exit", "timestamp": points[4].timestamp.isoformat()}}
+        def routed(events):
+            return {"http_status": 200, "ok": True, "response": {"route": {"tolls": events}}}
+
+        args = SimpleNamespace(api_url="https://example.invalid", api_key="test", send=True, max_calls=3)
+        with TemporaryDirectory() as temp:
+            pricing = TollGuruRun(args, Path(temp), {})
+            # The constituent responses contain ordinary tolls but omit the crossing.
+            reply = routed([{"id": "barrier"}])
+            with patch("trip_engine.send_tollguru", return_value=reply):
+                for trip in (left, right):
+                    pricing.price(point_csv(trip["points"]), trip["tollguru_type"], trip["trip_id"])
+            with patch("trip_engine.send_tollguru", return_value=routed([ticket, ticket])) as send:
+                result = split_vehicle(points, "v", config, [], bridge_guard=pricing.boundary)
+                send.assert_called_once()
+            merged, = result["trips"]
+            self.assertEqual(merged["trip_id"], left["trip_id"])
+            self.assertEqual(merged["points"], points)
+            boundary, = result["merged_boundaries"]
+            self.assertEqual(boundary["tickets"], [{"entry": left["points"][1].timestamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                                    "exit": right["points"][1].timestamp.strftime("%Y-%m-%dT%H:%M:%SZ")}])
+            self.assertEqual(result["bridge_calls"], 1)
+            self.assertEqual(pricing.boundary(left, right)[1], 0)
+
+        with TemporaryDirectory() as temp:
+            pricing = TollGuruRun(args, Path(temp), {})
+            with patch("trip_engine.send_tollguru", return_value=routed([{"type": "ticket", "start": ticket["start"]}])):
+                result = split_vehicle(points, "v", config, [], bridge_guard=pricing.boundary)
+            self.assertEqual(len(result["trips"]), 2)
+            self.assertEqual(result["boundary_decisions"][0]["decision"], "no_crossing_ticket")
+
+        for minutes, latitude_offset, reason in (
+            (0, .05, "bridge_resume_too_far"),
+            (24 * 60, 0, "bridge_gap_over_24_hours"),
+        ):
+            with self.subTest(reason=reason), patch("trip_engine.TollGuruRun.boundary") as guard:
+                shifted = points[:3] + [
+                    Point(point.vehicle_id, point.latitude + latitude_offset, point.longitude,
+                          point.timestamp + timedelta(minutes=minutes)) for point in points[3:]
+                ]
+                result = split_vehicle(shifted, "v", config, [], bridge_guard=guard)
+                guard.assert_not_called()
+                self.assertEqual(len(result["trips"]), 2)
+                self.assertEqual(result["boundary_decisions"][0]["decision"], reason)
+
     def test_24_hour_cut_can_use_a_stop_shorter_than_fifteen_minutes(self):
         base = datetime(2026, 12, 1, tzinfo=timezone.utc)
         times = [15 * index - (4 if index >= 85 else 0) for index in range(110)]

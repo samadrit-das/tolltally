@@ -3,12 +3,12 @@ import { displayMetrics } from './explorer-models';
 import { HIGH_COST_TOLL_USD } from '@/lib/constants';
 import { bucketStartKey, enumerateBucketKeys, toDateKey } from '@/lib/dates';
 import { matchesSearch, groupBy, totalCosts, tollCosts, tripCosts, pageRows, sortRows } from './http-analytics';
-import type { DateFilters, FacilityActivity, ImportResult, TollFilters, TripFilters, TrendFilters } from '@/types';
+import type { DateFilters, FacilityActivity, FleetSummary, ImportResult, TollFilters, TripFilters, TrendFilters } from '@/types';
 import type { TollTallyAPI, UploadProgressCallback } from './contract';
 import type { ExplorerDate, ExplorerOverview, ExplorerVehicle, ExplorerWindow, VehicleConfig, VehiclePatch } from './explorer-models';
 import {
   mapGpsHealth, mapImport, mapPage, mapToll, mapTrip, mapTripDetail, mapVehicle,
-  type ApiImport, type ApiPage, type ApiSummary, type ApiToll, type ApiTrip, type ApiVehicle,
+  type ApiHeadlines, type ApiImport, type ApiPage, type ApiSummary, type ApiToll, type ApiTrip, type ApiVehicle,
 } from './http-models';
 
 export const BASE_URL = (process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:8080/api').replace(/\/+$/, '');
@@ -39,8 +39,8 @@ function scopeQuery({ from, to, vehicleId }: Scope) {
   return { from, to, vehicle: vehicleId === 'all' ? undefined : vehicleId };
 }
 
-async function response(path: string, init?: RequestInit): Promise<Response> {
-  const result = await fetch(`${BASE_URL}${path}`, { cache: 'no-store', ...init });
+async function response(path: string, init?: RequestInit, baseUrl = BASE_URL): Promise<Response> {
+  const result = await fetch(`${baseUrl.replace(/\/+$/, '')}${path}`, { cache: 'no-store', ...init });
   if (!result.ok) {
     const body = await result.json().catch(() => null);
     throw new Error(body?.error?.message ?? `Request failed (HTTP ${result.status}).`);
@@ -48,8 +48,8 @@ async function response(path: string, init?: RequestInit): Promise<Response> {
   return result;
 }
 
-export async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  return (await response(path, init)).json() as Promise<T>;
+export async function request<T>(path: string, init?: RequestInit, baseUrl?: string): Promise<T> {
+  return (await response(path, init, baseUrl)).json() as Promise<T>;
 }
 
 function post<T>(path: string, body: unknown): Promise<T> {
@@ -132,7 +132,15 @@ const readTrips = (scope: Scope) => allPages<ApiTrip>('/trips', scopeQuery(scope
 const readTolls = (scope: Scope) => allPages<ApiToll>('/tolls', scopeQuery(scope));
 
 export async function getVehicleConfiguration() {
-  return (await readVehicles({})).map((row) => mapVehicle(row, []));
+  const path = '/vehicles?configuration=true';
+  return sharedRead(path, async () => {
+    const rows = await request<ApiVehicle[]>(path);
+    rows.sort((a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? '') || a.vehicle_id.localeCompare(b.vehicle_id));
+    return rows.map((row, index) => ({
+      ...mapVehicle({ ...row, trip_count: 0, toll_count: 0, total_toll_cost: null, currency: null, totals_by_currency: [] }, []),
+      name: row.name?.trim() || row.vehicle_name?.trim() || `Truck ${index + 1}`,
+    }));
+  });
 }
 
 export const explorerApi = {
@@ -225,32 +233,32 @@ async function unsupported(): Promise<never> {
   throw new Error('This action is only available with demo data.');
 }
 
+export async function getFleetHeadlines(
+  scope: DateFilters,
+  options: { signal?: AbortSignal; baseUrl?: string } = {},
+): Promise<FleetSummary> {
+  const summary = await request<ApiHeadlines>(pathWithQuery('/summary/headlines', {
+    ...scopeQuery(scope), high_cost_cad: HIGH_COST_TOLL_USD / displayAmount(1, 'CAD'),
+  }), { priority: 'high', signal: options.signal }, options.baseUrl);
+  const price = displayPrice(summary.total_toll_cost, summary.currency, summary.totals_by_currency);
+  return {
+    tollTrips: summary.toll_trips,
+    totalVehicles: summary.total_vehicles,
+    totalTrips: summary.total_trips,
+    totalDistanceKm: summary.total_distance_km,
+    totalTolls: summary.total_tolls,
+    totalTollExpense: price.cost,
+    currency: price.currency,
+    costs: price.costs,
+    highCostTolls: summary.high_cost_tolls,
+    flaggedTrips: summary.failed_trips,
+  };
+}
+
 export const httpApi: TollTallyAPI = {
-  async getSummary(scope) {
-    const [summary, trips, tolls, vehicles] = await Promise.all([
-      readSummary(scope), readTrips(scope), readTolls(scope), readVehicles(scope),
-    ]);
-    const active = vehicles.filter((vehicle) => !scope.from && !scope.to || vehicle.trip_count > 0);
-    const minimumToll = summary.pricing_scenarios?.minimum_toll_cost;
-    const minimumCosts = displayCosts(minimumToll?.totals_by_currency ?? []);
-    const gpsTollTotalUsd = minimumCosts.length === 1 && minimumCosts[0].currency === 'USD'
-      ? minimumCosts[0].cost
-      : minimumCosts.length === 0 && minimumToll?.unknown_trips === 0 ? 0 : null;
-    return {
-      tollTrips: trips.filter((trip) => trip.status === 'completed' && (trip.toll_count ?? 0) > 0).length,
-      gpsTollTotalUsd,
-      totalVehicles: summary.total_vehicles,
-      activeVehicles: active.every((vehicle) => vehicle.active !== undefined) ? active.filter((vehicle) => vehicle.active).length : null,
-      totalTrips: summary.total_trips, totalTolls: summary.total_tolls, totalTollExpense: summary.total_toll_cost,
-      currency: summary.currency, costs: summary.totals_by_currency,
-      incompletePricingTrips: summary.incomplete_pricing_trips,
-      pricingScenarios: summary.pricing_scenarios,
-      highCostTolls: tolls.filter((toll) => toll.charge != null && toll.currency && displayCurrency(toll.currency) === 'USD' &&
-        displayAmount(toll.charge, toll.currency) >= HIGH_COST_TOLL_USD).length,
-      averageTollPerTrip: summary.priced_trip_count && summary.total_toll_cost !== null ? summary.total_toll_cost / summary.priced_trip_count : null,
-      flaggedTrips: trips.filter((trip) => trip.status === 'failed').length,
-    };
-  },
+  getSummary: getFleetHeadlines,
+  getLatestReportingDate: () => request<{ latest_date: string | null }>('/summary/latest-date')
+    .then((summary) => summary.latest_date),
   getTollTrends: trends,
   async getTollFrequency(scope) {
     const tolls = await readTolls(scope);
@@ -268,13 +276,14 @@ export const httpApi: TollTallyAPI = {
     );
   },
   async getVehicleRanking(scope) {
-    const [summary, vehicles] = await Promise.all([readSummary(scope), readVehicles(scope)]);
+    const [summary, vehicles, configurations] = await Promise.all([readSummary(scope), readVehicles(scope), getVehicleConfiguration()]);
     const byId = new Map(vehicles.map((row) => [row.vehicle_id, row]));
+    const names = new Map(configurations.map((vehicle) => [vehicle.id, vehicle.name]));
     return [...groupBy(summary.cost_by_vehicle, (row) => row.currency)].flatMap(([currency, rows]) =>
       rows.sort((a, b) => b.cost - a.cost).slice(0, scope.limit ?? 8).map((row) => {
         const vehicle = byId.get(row.vehicle_id);
         return {
-          vehicleId: row.vehicle_id, name: vehicle?.name ?? vehicle?.vehicle_name ?? row.vehicle_id,
+          vehicleId: row.vehicle_id, name: names.get(row.vehicle_id) ?? `Truck ending ${row.vehicle_id.slice(-4)}`,
           trips: vehicle?.trip_count ?? 0, tollExpense: row.cost, currency,
         };
       }),

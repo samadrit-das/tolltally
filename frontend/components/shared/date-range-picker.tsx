@@ -11,7 +11,7 @@ import { RANGE_PRESETS, useDateRange } from '@/hooks/use-date-range';
 import { isHttpMode } from '@/services/api';
 
 export function DateRangePicker() {
-  const { preset, label, filters, customFrom, customTo, setPreset } = useDateRange();
+  const { preset, label, filters, customFrom, customTo, latestDate, latestDateError, setPreset } = useDateRange();
   const from = filters.from ?? customFrom;
   const to = filters.to ?? customTo;
 
@@ -30,12 +30,18 @@ export function DateRangePicker() {
               variant={preset === item.value ? 'default' : 'outline'}
               size="sm"
               aria-pressed={preset === item.value}
+              disabled={item.days !== null && !latestDate}
               onClick={() => setPreset(item.value)}
             >
               {item.label}
             </Button>
           ))}
         </fieldset>
+        <p className="text-xs text-muted-foreground">
+          {latestDate ? `Presets end on ${latestDate} UTC.`
+            : latestDateError ? 'Could not load the last reporting date.'
+              : latestDate === null ? 'No trips have been recorded yet.' : 'Finding the last reporting date…'}
+        </p>
         <CustomRange key={`${preset}:${from}:${to}`} initialFrom={from} initialTo={to} />
       </PopoverContent>
     </Popover>

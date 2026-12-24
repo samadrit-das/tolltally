@@ -615,20 +615,23 @@ export const mockApi: TollTallyAPI = {
     const tolls = scopedTolls(s, filters);
     const vehicleIds = new Set(trips.map((trip) => trip.vehicleId));
     const vehicles = filters.from || filters.to ? s.vehicles.filter((vehicle) => vehicleIds.has(vehicle.id)) : s.vehicles;
-    const totalTollExpense = sumMoney(tolls.map((toll) => toll.calculatedToll));
     return {
       totalVehicles: vehicles.length,
-      activeVehicles: vehicles.filter((vehicle) => vehicle.active).length,
       totalTrips: trips.length,
+      totalDistanceKm: roundKm(trips.reduce((sum, trip) => sum + trip.distanceKm, 0)),
       tollTrips: trips.filter((trip) => (trip.tollCount ?? 0) > 0).length,
       totalTolls: tolls.length,
-      totalTollExpense,
-      gpsTollTotalUsd: sumMoney(tolls.filter((toll) => toll.detection === 'GPS').map((toll) => toll.calculatedToll)),
+      totalTollExpense: sumMoney(trips.map((trip) => trip.tollCost)),
       highCostTolls: tolls.filter((toll) => toll.calculatedToll >= HIGH_COST_TOLL_USD).length,
-      averageTollPerTrip: trips.length ? roundMoney(totalTollExpense / trips.length) : 0,
       flaggedTrips: trips.filter((trip) => trip.status === 'flagged').length,
       currency: 'USD',
     } satisfies FleetSummary;
+  },
+  async getLatestReportingDate() {
+    return scopedTrips(snapshot(), {}).reduce<string | null>((latest, trip) => {
+      const day = toDateKey(trip.startTime);
+      return latest === null || day > latest ? day : latest;
+    }, null);
   },
 
   async getTollTrends(filters) {

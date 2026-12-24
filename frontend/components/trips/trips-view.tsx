@@ -10,7 +10,7 @@ import { EmptyState, KpiCard, PageHeader, Pagination, SearchField, SortableHead,
 import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useDateRange } from '@/hooks/use-date-range';
-import { useTripSummary, useTrips, useVehicleConfig } from '@/hooks/use-tolltally';
+import { useFleetSummary, useTrips, useVehicleConfig } from '@/hooks/use-tolltally';
 import { downloadBlob } from '@/lib/download';
 import { getErrorMessage } from '@/lib/errors';
 import { formatCurrency, formatDateTime, formatDuration, formatInteger, formatKm } from '@/lib/format';
@@ -68,7 +68,7 @@ export function TripsView() {
   };
 
   const trips = useTrips({ ...scope, page, pageSize: PAGE_SIZE, sortBy, sortDir });
-  const summary = useTripSummary(scope);
+  const summary = useFleetSummary();
   const pageCount = trips.data?.pageCount;
   useEffect(() => {
     if (!trips.isLoading && pageCount !== undefined && page > Math.max(1, pageCount)) setPage(Math.max(1, pageCount));
@@ -112,7 +112,7 @@ export function TripsView() {
     <div className="space-y-6">
       <PageHeader
         title="Trips"
-        description="GPS-derived trips with toll crossings and data quality. Open a trip to see its route, gaps, and flags."
+        description="Totals cover the selected date range. Use the table filters to find specific trips."
         actions={
           <Button variant="outline" onClick={() => void exportCsv()} disabled={exporting}>
             <Download aria-hidden />
@@ -131,7 +131,7 @@ export function TripsView() {
           <section aria-label="Trip summary" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             <KpiCard label="Trips" value={formatInteger(stats.totalTrips)} icon={Route} tone="blue" />
             <KpiCard label="Distance" value={formatKm(stats.totalDistanceKm)} icon={Gauge} tone="mint" />
-            <KpiCard label="Toll cost" value={formatCurrency(stats.totalTollCost, stats.currency, stats.costs)} icon={Wallet} tone="lavender" />
+            <KpiCard label="Toll spend" value={formatCurrency(stats.totalTollExpense, stats.currency, stats.costs)} icon={Wallet} tone="lavender" wrapValue />
             <KpiCard label={isHttpMode ? "Failed" : "Flagged"} value={formatInteger(stats.flaggedTrips)} hint="Needs review" icon={Flag} tone="pink" />
           </section>
         )}
@@ -199,12 +199,12 @@ export function TripsView() {
                       <TableRow key={trip.id}>
                         <TableCell><TripBookmarkButton tripId={trip.id} bookmarked={trip.bookmarked} compact /></TableCell>
                         <TableCell className="whitespace-nowrap">
-                          <Link href={`/trips/${encodeURIComponent(trip.id)}`} className="font-medium text-primary underline-offset-4 hover:underline">
+                          <Link href={`/trips/${encodeURIComponent(trip.id)}`} className="font-medium text-link underline-offset-4 hover:underline">
                             {formatDateTime(trip.startTime)}
                           </Link>
                         </TableCell>
-                        <TableCell>{vehicleNames.get(trip.vehicleId) ?? trip.vehicleId}</TableCell>
-                        <TableCell className="max-w-64 truncate">
+                        <TableCell title={trip.vehicleId}>{vehicleNames.get(trip.vehicleId) ?? `Truck ending ${trip.vehicleId.slice(-4)}`}</TableCell>
+                        <TableCell className="min-w-44 whitespace-normal">
                           {trip.originName} → {trip.destinationName}
                         </TableCell>
                         <TableCell className="whitespace-nowrap">{formatKm(trip.distanceKm)}</TableCell>

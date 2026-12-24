@@ -17,6 +17,8 @@ Base URL `http://localhost:8080`. The dashboard and download routes below also a
 | `POST /api/tollguru/calculate` | Legacy vehicle-day JSON `vehicles`, optional `date`, `max_calls` | `vehicles`, `gps_points`, `api_responses` | Smoke passed · legacy request and cache |
 | `GET /api/day3/analyze` | `vehicle`, optional `date`, `retry=true` | `vehicles`, `gps_points`, `trips`, `day3_analyses`, optional `tolltally_baselines` | Smoke passed · all strategies, fallback date and incomplete results |
 | `GET /summary` | `vehicle`, `from`, `to` | `trips`, `vehicles`, `tolls` | Smoke passed · date filters and currency totals |
+| `GET /summary/headlines` | `from`, `to` | `trips`, `vehicles`, `tolls` | Shared selected-payment toll spend and trip count for the Dashboard, Trips, and Transactions |
+| `GET /summary/latest-date` | None | `trips` | Latest UTC trip start date for reporting presets |
 | `GET /vehicles` | `vehicle`, `from`, `to` | `vehicles`, `gps_points`, `trips` | Smoke passed · configured vehicles |
 | `GET /vehicles/{id}` | `from`, `to` | `vehicles`, `gps_points`, `trips` | Smoke passed · GPS and cost statistics |
 | `PATCH /vehicles/{id}` | JSON configuration fields | `vehicles` | Updates an existing vehicle |
@@ -127,6 +129,10 @@ The legacy calculation endpoint accepts the same selection, defaults to a one-ca
 The full response includes both deltas, ticket evidence, GPS quality and any available diagnostic CSV paths.
 
 ## Dashboard reads
+
+Dashboard, Trips, and Transactions use the same trip-based headline total for the selected date range. The total sums the published selected-payment price once per trip and currency. Transaction rows show individual event charges, which can differ in date or pricing coverage from the trip total. Express price scenarios remain available in trip details.
+
+Trip responses can show a nearby place matched locally to the GPS endpoint, within 25 km. The included place list covers the United States, Canada, and Mexico. Coordinates remain available when a nearby place is unavailable. The place index is adapted from [GeoNames](https://www.geonames.org/export/) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 **Summary.** `GET /summary?from=2026-12-01&to=2026-12-10`. Counts and daily costs use the trip start date. Recent tolls use their event date, falling back to trip date if the event date is unavailable. An unfiltered summary counts all configured vehicles. A filtered summary counts vehicles with matching trips.
 

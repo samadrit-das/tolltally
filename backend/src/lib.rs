@@ -1,6 +1,7 @@
 mod api;
 mod pricing;
 mod dashboard;
+mod places;
 mod day2_routes;
 mod day3_routes;
 mod explorer;
@@ -28,6 +29,8 @@ use tower_http::cors::{Any, CorsLayer};
 pub fn app(db: Database) -> Router {
     let read = Router::new()
         .route("/summary", get(dashboard::summary))
+        .route("/summary/headlines", get(dashboard::headlines))
+        .route("/summary/latest-date", get(dashboard::latest_reporting_date))
         .route("/vehicles", get(dashboard::vehicles))
         .route("/vehicles/{id}", get(dashboard::vehicle).patch(vehicle_settings::patch_vehicle))
         .route("/vehicles/{id}/trips", get(dashboard::vehicle_trips))

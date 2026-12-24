@@ -9,7 +9,7 @@ import { DataState } from '@/components/shared/data-state';
 import { ConfirmDialog } from '@/components/shared/confirm-dialog';
 import { KpiCard, PageHeader, SectionCard, StatusBadge, EmptyState, type Tone } from '@/components/shared/ui-kit';
 import { Button } from '@/components/ui/button';
-import { refreshAllData, useTrip } from '@/hooks/use-tolltally';
+import { refreshAllData, useTrip, useVehicleConfig } from '@/hooks/use-tolltally';
 import { getErrorMessage } from '@/lib/errors';
 import { formatCurrency, formatDateTime, formatDuration, formatInteger, formatKm, formatTime } from '@/lib/format';
 import { api, isHttpMode } from '@/services/api';
@@ -54,6 +54,14 @@ function recordedCost(trip: Trip) {
   if (!isHttpMode) return formatCurrency(trip.tollCost, trip.currency, trip.costs);
   if (trip.status === 'completed' && trip.tollCount === 0) return formatCurrency(0, trip.currency ?? 'USD');
   return knownTripCosts(trip).map((row) => formatCurrency(row.cost, row.currency)).join(' · ') || 'Unavailable';
+}
+
+function TripVehicleLink({ vehicleId }: { vehicleId: string }) {
+  const vehicles = useVehicleConfig();
+  const name = vehicles.data?.find((vehicle) => vehicle.id === vehicleId)?.name;
+  return <Link className="text-sm text-link underline underline-offset-4" href={`/vehicles/${encodeURIComponent(vehicleId)}`}>
+    {name ?? `Truck ending ${vehicleId.slice(-4)}`}
+  </Link>;
 }
 
 export function TripDetailView({ tripId, embedded = false }: { tripId: string; embedded?: boolean }) {
@@ -120,7 +128,7 @@ export function TripDetailView({ tripId, embedded = false }: { tripId: string; e
             {details.pricingStale && <StatusBadge tone="yellow">Pricing may be stale</StatusBadge>}
             {details.ticketSplitStatus === 'pending' && <StatusBadge tone="yellow">Ticket exit pending</StatusBadge>}
             {details.ticketSplitStatus === 'needs_review' && <StatusBadge tone="peach">Ticket visit needs review</StatusBadge>}
-            {isHttpMode && <Link className="break-all text-sm text-primary underline underline-offset-4" href={`/vehicles/${encodeURIComponent(details.vehicleId)}`}>Vehicle {details.vehicleId}</Link>}
+            {isHttpMode && <TripVehicleLink vehicleId={details.vehicleId} />}
             {details.pricedVehicleType && <span className="text-sm text-muted-foreground">{details.status === 'completed' ? 'Priced as' : 'Detected as'} {details.pricedVehicleType}</span>}
           </div>
 

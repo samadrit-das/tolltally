@@ -28,6 +28,7 @@ pub struct Filters {
     pub configuration: Option<bool>,
     pub charged: Option<bool>,
     pub bookmarked: Option<bool>,
+    pub high_cost_cad: Option<f64>,
 }
 
 impl Filters {
@@ -236,7 +237,12 @@ async fn page(
         .await?
         .pop()
         .unwrap_or_default();
-    let items = rows(&result, "items");
+    let mut items = rows(&result, "items");
+    if collection == "trips" {
+        for trip in items.as_array_mut().into_iter().flatten() {
+            attach_trip_places(trip);
+        }
+    }
     let counts = rows(&result, "count");
     result.clear();
     Ok(Json(json!({"items": items, "page": page, "limit": limit,
@@ -269,6 +275,23 @@ async fn trip_list(db: Database, filters: Filters) -> Result<Json<Value>, Error>
             ],
             "as": "toll_charge_ranges",
         }},
+        doc! {"$lookup": {
+            "from": "trips", "localField": "trip_id", "foreignField": "trip_id", "as": "_endpoints",
+            "pipeline": [{"$project": {
+                "_id": 0,
+                "_start_line": {"$arrayElemAt": [{"$split": [
+                    {"$substrCP": [{"$ifNull": ["$gps_csv", ""]}, 0, 256]}, "\n"
+                ]}, 1]},
+                "_end_line": {"$let": {"vars": {"csv": {"$ifNull": ["$gps_csv", ""]}}, "in": {
+                    "$arrayElemAt": [{"$split": [{"$trim": {"input": {"$substrCP": [
+                        "$$csv", {"$max": [0, {"$subtract": [{"$strLenCP": "$$csv"}, 256]}]}, 256
+                    ]}}}, "\n"]}, -1]
+                }}},
+            }}],
+        }},
+        doc! {"$set": {"_start_line": {"$arrayElemAt": ["$_endpoints._start_line", 0]},
+            "_end_line": {"$arrayElemAt": ["$_endpoints._end_line", 0]}}},
+        doc! {"$unset": "_endpoints"},
         trip_list_projection(),
     ]);
     page(
@@ -404,6 +427,7 @@ pub async fn trip(
     result["tolls"] = plain(Bson::Array(tolls.into_iter().map(Bson::Document).collect()));
     result["start_coordinates"] = json!(coordinates.first());
     result["end_coordinates"] = json!(coordinates.last());
+    attach_trip_places(&mut result);
     result["route_geometry"] = if coordinates.is_empty() {
         Value::Null
     } else {
@@ -414,6 +438,33 @@ pub async fn trip(
 
 fn valid_position(lng: f64, lat: f64) -> Option<[f64; 2]> {
     ((-180.0..=180.0).contains(&lng) && (-90.0..=90.0).contains(&lat)).then_some([lng, lat])
+}
+
+fn attach_trip_places(trip: &mut Value) {
+    let Some(trip) = trip.as_object_mut() else { return };
+    for (line, coordinate, name) in [
+        ("_start_line", "start_coordinates", "origin_name"),
+        ("_end_line", "end_coordinates", "destination_name"),
+    ] {
+        let gps = trip.remove(line);
+        let point = trip.get(coordinate).and_then(|value| {
+            valid_position(value[0].as_f64()?, value[1].as_f64()?)
+        }).or_else(|| {
+            let mut fields = gps.as_ref()?.as_str()?.split(',');
+            let lat = fields.next()?.parse().ok()?;
+            let lng = fields.next()?.parse().ok()?;
+            valid_position(lng, lat)
+        });
+        if let Some(point) = point {
+            trip.insert(coordinate.to_owned(), json!(point));
+            let has_name = trip.get(name).and_then(Value::as_str).is_some_and(|name| !name.trim().is_empty());
+            if !has_name {
+                if let Some(city) = crate::places::nearby_city(point) {
+                    trip.insert(name.to_owned(), json!(city));
+                }
+            }
+        }
+    }
 }
 
 fn shape_coordinates(shape: &Bson) -> Option<Vec<[f64; 2]>> {
@@ -508,6 +559,108 @@ pub async fn summary(
         "recent_trips": rows(&rollup, "recent_trips"),
         "recent_tolls": recent_tolls,
     })))
+}
+
+pub async fn headlines(
+    State(db): State<Database>,
+    Query(filters): Query<Filters>,
+) -> Result<Json<Value>, Error> {
+    let scope = filters.matches()?;
+    let mut match_trips = scope.clone();
+    match_trips.insert("status", doc! {"$ne": "superseded"});
+    let mut pipeline = trip_scope(match_trips);
+    pipeline.push(doc! {"$project": {"vehicle_id": 1, "status": 1, "distance_km": 1,
+        "toll_count": 1, "toll_cost": 1, "currency": 1, "cost_by_currency": 1}});
+    pipeline.push(doc! {"$facet": {
+        "counts": [
+            {"$group": {"_id": "$vehicle_id", "trips": {"$sum": 1}, "distance": {"$sum": "$distance_km"},
+                "failed": {"$sum": {"$cond": [{"$eq": ["$status", "failed"]}, 1, 0]}},
+                "tolls": {"$sum": {"$cond": [{"$eq": ["$status", "completed"]}, "$toll_count", 0]}},
+                "toll_trips": {"$sum": {"$cond": [{"$and": [{"$eq": ["$status", "completed"]},
+                    {"$gt": ["$toll_count", 0]}]}, 1, 0]}}}},
+            {"$group": {"_id": null, "trips": {"$sum": "$trips"}, "distance": {"$sum": "$distance"},
+                "failed": {"$sum": "$failed"}, "vehicles": {"$sum": 1},
+                "tolls": {"$sum": "$tolls"}, "toll_trips": {"$sum": "$toll_trips"}}},
+        ],
+        "costs": [
+            {"$match": {"status": "completed"}},
+            {"$set": {"cost_by_currency": {"$ifNull": ["$cost_by_currency",
+                {"$cond": [{"$and": [{"$isNumber": "$toll_cost"}, {"$eq": [{"$type": "$currency"}, "string"]}]},
+                    [{"currency": "$currency", "cost": "$toll_cost"}], []]}]}}},
+            {"$unwind": "$cost_by_currency"},
+            {"$group": {"_id": "$cost_by_currency.currency", "cost": {"$sum": "$cost_by_currency.cost"}}},
+            {"$project": {"_id": 0, "currency": "$_id", "cost": 1}},
+            {"$sort": {"currency": 1}},
+        ],
+        "priced": [{"$match": {"status": "completed", "$or": [
+            {"toll_cost": {"$type": "number"}}, {"cost_by_currency.0": {"$exists": true}}
+        ]}}, {"$count": "trips"}],
+    }});
+
+    let cad = filters.high_cost_cad.unwrap_or(25.0 * 1.3978);
+    if !cad.is_finite() || cad <= 0.0 {
+        return Err(api::bad("Invalid CAD high toll threshold"));
+    }
+    let all_vehicles = scope.is_empty();
+    let mut toll_scope = scope;
+    toll_scope.insert("$or", vec![
+        doc! {"currency": "USD", "charge": {"$gte": 25.0}},
+        doc! {"currency": "CAD", "charge": {"$gte": cad}},
+    ]);
+    let mut high_tolls = vec![doc! {"$match": toll_scope}];
+    high_tolls.extend(canonical_tolls());
+    high_tolls.push(doc! {"$count": "total"});
+    let vehicle_count = async {
+        if all_vehicles {
+            db.collection::<Document>("vehicles").count_documents(doc! {}).await
+                .map(Some).map_err(api::internal)
+        } else {
+            Ok(None)
+        }
+    };
+    let (mut rollup, high, vehicle_count) = tokio::try_join!(
+        aggregate(&db, "trips", pipeline), aggregate(&db, "tolls", high_tolls), vehicle_count
+    )?;
+    let rollup = rollup.pop().unwrap_or_default();
+    let counts = &rows(&rollup, "counts")[0];
+    let breakdown = rows(&rollup, "costs");
+    let (mut total, currency) = cost(&breakdown);
+    if breakdown.as_array().is_some_and(Vec::is_empty)
+        && counts["tolls"].as_u64().unwrap_or(0) > 0
+        && rows(&rollup, "priced")[0]["trips"].as_u64().unwrap_or(0) == 0
+    {
+        total = Value::Null;
+    }
+    Ok(Json(json!({
+        "total_toll_cost": total, "currency": currency, "totals_by_currency": breakdown,
+        "total_trips": counts["trips"].as_u64().unwrap_or(0),
+        "total_distance_km": counts["distance"].as_f64().unwrap_or(0.0),
+        "total_tolls": counts["tolls"].as_u64().unwrap_or(0),
+        "toll_trips": counts["toll_trips"].as_u64().unwrap_or(0),
+        "failed_trips": counts["failed"].as_u64().unwrap_or(0),
+        "total_vehicles": vehicle_count.unwrap_or_else(|| counts["vehicles"].as_u64().unwrap_or(0)),
+        "high_cost_tolls": high.first().and_then(|row| api::number(row.get("total"))).unwrap_or(0.0),
+    })))
+}
+
+pub async fn latest_reporting_date(State(db): State<Database>) -> Result<Json<Value>, Error> {
+    let trips = db.collection::<Document>("trips");
+    let indexed = async {
+        trips.find_one(doc! {"status": {"$ne": "superseded"}, "date": {"$type": "string"}})
+            .sort(doc! {"date": -1}).projection(doc! {"date": 1, "_id": 0})
+            .await.map_err(api::internal)
+    };
+    let legacy = aggregate(&db, "trips", vec![
+        doc! {"$match": {"status": {"$ne": "superseded"}, "date": null}},
+        trip_dates(),
+        doc! {"$group": {"_id": null, "date": {"$max": "$date"}}},
+    ]);
+    let (indexed, legacy) = tokio::try_join!(indexed, legacy)?;
+    let latest = indexed.iter().chain(&legacy)
+        .filter_map(|row| row.get_str("date").ok())
+        .filter(|date| api::day(date).is_ok())
+        .max();
+    Ok(Json(json!({"latest_date": latest})))
 }
 
 async fn vehicle_rows(db: &Database, filters: Filters) -> Result<Vec<Value>, Error> {

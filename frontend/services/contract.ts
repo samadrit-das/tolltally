@@ -39,6 +39,7 @@ export type UploadProgressCallback = (percent: number | null) => void;
 export interface TollTallyAPI {
   // Dashboard and analytics
   getSummary(filters: DateFilters): Promise<FleetSummary>;
+  getLatestReportingDate(): Promise<string | null>;
   getTollTrends(filters: TrendFilters): Promise<TrendPoint[]>;
   getTollFrequency(filters: TrendFilters): Promise<FrequencyPoint[]>;
   getExpenseDistribution(filters: DateFilters): Promise<ExpenseSlice[]>;

@@ -229,18 +229,14 @@ export interface TollSummary {
 }
 
 export interface FleetSummary {
-  pricingScenarios?: PricingScenarios;
-  incompletePricingTrips?: number;
   tollTrips: number;
-  gpsTollTotalUsd: number | null;
   totalVehicles: number;
-  activeVehicles: number | null;
   totalTrips: number;
+  totalDistanceKm: number;
   totalTolls: number;
   totalTollExpense: number | null;
   costs?: CurrencyTotal[];
   highCostTolls: number;
-  averageTollPerTrip: number | null;
   flaggedTrips: number;
   currency: Currency | null;
 }

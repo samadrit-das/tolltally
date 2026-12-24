@@ -1,4 +1,4 @@
-use super::{km, locate, match_point, trace, Point};
+use super::{continuation, km, locate, match_point, trace, Point, MAX_GAP_SECONDS};
 use crate::{
     api::{self, Error},
     trip_tolls as tolls,
@@ -98,11 +98,33 @@ fn edge_unmatched(body: Option<&Value>, points: &[Point], left: bool) -> Option<
     Some(ticket_endpoint(edge, points, !left).is_none())
 }
 
-fn crossing_tickets(
-    events: &[Value],
-    left: &[Point],
-    right: &[Point],
-) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+fn missing_id_from_pair(event: &Value) -> Option<[String; 2]> {
+    fn id(value: &Value) -> Option<String> {
+        match value {
+            Value::String(id) if !id.trim().is_empty() => Some(id.trim().to_owned()),
+            Value::Number(id) => Some(id.to_string()),
+            _ => None,
+        }
+    }
+    if id(tolls::value(event, &["id", "tollId"])).is_some() {
+        return None;
+    }
+    let plaza_id = |keys: &[&str]| {
+        id(tolls::value(
+            tolls::value(event, keys),
+            &["id", "tollId", "plazaId"],
+        ))
+    };
+    Some([plaza_id(&["entry", "start"])?, plaza_id(&["exit", "end"])?])
+}
+
+#[derive(Debug, PartialEq)]
+struct CrossingTicket {
+    interval: (DateTime<Utc>, DateTime<Utc>),
+    plaza_ids: Option<[String; 2]>,
+}
+
+fn crossing_tickets(events: &[Value], left: &[Point], right: &[Point]) -> Vec<CrossingTicket> {
     events
         .iter()
         .filter(|event| is_ticket(event))
@@ -112,8 +134,10 @@ fn crossing_tickets(
             // Location-only endpoints must match their own side unambiguously.
             let on_other_side = ticket_endpoint(event, right, true).is_some()
                 || ticket_endpoint(event, left, false).is_some();
-            (!on_other_side && left[entry].time < right[exit].time)
-                .then_some((left[entry].time, right[exit].time))
+            (!on_other_side && left[entry].time < right[exit].time).then(|| CrossingTicket {
+                interval: (left[entry].time, right[exit].time),
+                plaza_ids: missing_id_from_pair(event),
+            })
         })
         .collect()
 }
@@ -485,7 +509,7 @@ async fn guard_pair(
         return Ok(None);
     };
     let gap = start - end;
-    if gap < chrono::Duration::zero() || gap > chrono::Duration::seconds(BRIDGE_GAP_SECONDS) {
+    if gap < chrono::Duration::zero() || gap > chrono::Duration::seconds(MAX_GAP_SECONDS) {
         return Ok(None);
     }
     let (Ok(left_csv), Ok(right_csv)) = (left.get_str("gps_csv"), right.get_str("gps_csv")) else {
@@ -512,6 +536,10 @@ async fn guard_pair(
     let (Ok(a), Ok(b)) = (trace(left_csv), trace(right_csv)) else {
         return Ok(None);
     };
+    let long_gap = gap > chrono::Duration::seconds(BRIDGE_GAP_SECONDS);
+    if long_gap && continuation(&a, &b).is_none_or(|suffix| suffix.len() != b.len()) {
+        return Ok(None);
+    }
     let pricing = BoundaryPricing {
         db,
         client,
@@ -525,7 +553,8 @@ async fn guard_pair(
     let head = &b[..bridge_side(&b, false)];
     let bridge_csv = guard_csv(&[tail, head].concat());
     let bridge_hash = pricing.hash(&bridge_csv);
-    let complete_edges = pricing.cached(&bridge_hash).await?.is_none()
+    let complete_edges = !long_gap
+        && pricing.cached(&bridge_hash).await?.is_none()
         && pricing.prefilter(left_csv, &a, true).await? == Some(false)
         && pricing.prefilter(right_csv, &b, false).await? == Some(false);
     let field = format!(
@@ -555,11 +584,12 @@ async fn guard_pair(
         .price(&bridge_csv, &bridge_hash, &mut remaining)
         .await?;
     let calls = 3 - remaining;
-    let protections = bridge
+    let crossing = bridge
         .as_ref()
         .and_then(|(_, body)| route_events(body))
         .map(|events| crossing_tickets(events, tail, head))
         .unwrap_or_default();
+    let protections: Vec<_> = crossing.iter().map(|ticket| ticket.interval).collect();
     let decision = if bridge.is_none() {
         "bridge_deferred"
     } else if protections.is_empty() {
@@ -589,6 +619,7 @@ async fn guard_pair(
     stops.dedup();
     let parts = length_parts(&joined, &stops, &protections, &body);
     let mut replacements = Vec::with_capacity(parts.len());
+    let mut crossing_repriced = !long_gap;
     for (index, part) in parts.into_iter().enumerate() {
         let id = if index == 0 {
             left_id.into()
@@ -605,6 +636,14 @@ async fn guard_pair(
         let Some((part_raw, part_body)) = result else {
             return Ok(None);
         };
+        if !crossing_repriced {
+            let boundary = part.partition_point(|point| point.time < b[0].time);
+            if boundary > 0 && boundary < part.len() {
+                crossing_repriced = route_events(&part_body).is_some_and(|events| {
+                    !crossing_tickets(events, &part[..boundary], &part[boundary..]).is_empty()
+                });
+            }
+        }
         let trip = replacement(left, right, part, csv, &id, kind, &stops);
         let Ok(normalized) = tolls::normalize(&part_body, &trip, &part_hash) else {
             return Ok(None);
@@ -619,13 +658,31 @@ async fn guard_pair(
         ).upsert(true).await.map_err(api::internal)?;
         replacements.push(trip);
     }
-    let protection_rows: Vec<_> = protections
+    if !crossing_repriced {
+        manifest
+            .update_one(
+                doc! {"_id": vehicle},
+                doc! {"$set": {&field: record("no_crossing_ticket_on_reprice", Some(&bridge_hash))}},
+            )
+            .await
+            .map_err(api::internal)?;
+        return Ok(None);
+    }
+    let protection_rows: Vec<_> = crossing
         .iter()
-        .map(|(entry, exit)| {
-            doc! {
+        .map(|ticket| {
+            let (entry, exit) = ticket.interval;
+            let mut row = doc! {
                 "entry": entry.to_rfc3339(), "exit": exit.to_rfc3339(),
                 "kept_trip_id": left_id, "superseded_trip_id": right_id, "protected": true,
+            };
+            if let Some([entry_id, exit_id]) = &ticket.plaza_ids {
+                row.insert(
+                    "ticket_plaza_ids",
+                    doc! {"entry": entry_id, "exit": exit_id},
+                );
             }
+            row
         })
         .collect();
     let mut stage = left.clone();
@@ -715,13 +772,15 @@ mod tests {
     fn bridge_requires_entry_and_exit_on_opposite_sides() {
         let left = [point(0, 40.0), point(4, 40.02), point(8, 40.04)];
         let right = [point(15, 40.08), point(19, 40.10), point(23, 40.12)];
-        let entry =
-            json!({"lat":40.02, "lng":-74.0, "arrival":{"time":"2026-11-30T19:04:00-05:00"}});
-        let exit = json!({"lat":40.10, "lng":-74.0, "arrival":{"time":"2026-12-01T00:19:00Z"}});
+        let entry = json!({"id":12, "lat":40.02, "lng":-74.0, "arrival":{"time":"2026-11-30T19:04:00-05:00"}});
+        let exit = json!({"id":"exit", "lat":40.10, "lng":-74.0, "arrival":{"time":"2026-12-01T00:19:00Z"}});
         let complete = json!({"type":"ticket", "start":entry, "end":exit});
         assert_eq!(
             crossing_tickets(&[complete], &left, &right),
-            vec![(left[1].time, right[1].time)]
+            vec![CrossingTicket {
+                interval: (left[1].time, right[1].time),
+                plaza_ids: Some(["12".into(), "exit".into()]),
+            }]
         );
         let toll_free = json!({"route":{"hasTolls":false,"tolls":[]}});
         assert_eq!(edge_unmatched(Some(&toll_free), &left, true), None);
@@ -753,7 +812,7 @@ mod tests {
         let kind = "2AxlesAuto";
         let url = "http://127.0.0.1:1";
         let a = [point(0, 40.0), point(4, 40.02), point(8, 40.04)];
-        let b = [point(15, 40.08), point(19, 40.10), point(23, 40.12)];
+        let b = [point(75, 40.05), point(79, 40.10), point(83, 40.12)];
         db.collection::<Document>("vehicles")
             .insert_one(doc! {"vehicle_id": vehicle, "vehicle_type": kind})
             .await
@@ -775,7 +834,7 @@ mod tests {
         let cached = json!({"route": {"currency":"USD", "costs":{"minimumTollCost":7.25,"maximumTollCost":9.75},
             "hasTolls":true, "tolls":[{"type":"ticket","cashCost":9.75,"tagCost":7.25,
                 "start":{"lat":40.02,"lng":-74.0,"arrival":{"time":"2026-12-01T00:04:00Z"}},
-                "end":{"lat":40.10,"lng":-74.0,"arrival":{"time":"2026-12-01T00:19:00Z"}}}]}});
+                "end":{"lat":40.10,"lng":-74.0,"arrival":{"time":"2026-12-01T01:19:00Z"}}}]}});
         db.collection::<Document>("ticket_window_cache")
             .insert_one(doc! {"_id": tolls::pricing_hash(&joined, kind, url, None), "response": cached.to_string()})
             .await.unwrap();

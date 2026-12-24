@@ -1,6 +1,6 @@
 'use client';
 
-import { AlertTriangle, Download, Gauge, Receipt, Wallet } from 'lucide-react';
+import { AlertTriangle, Download, Gauge, Receipt, Route, Wallet } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { DataState } from '@/components/shared/data-state';
@@ -10,7 +10,7 @@ import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useDateRange } from '@/hooks/use-date-range';
-import { useToll, useTolls, useTollSummary, useVehicleConfig } from '@/hooks/use-tolltally';
+import { useFleetSummary, useToll, useTolls, useTollSummary, useVehicleConfig } from '@/hooks/use-tolltally';
 import { downloadBlob } from '@/lib/download';
 import { getErrorMessage } from '@/lib/errors';
 import { formatCurrency, formatDateTime, formatInteger } from '@/lib/format';
@@ -68,6 +68,7 @@ export function TransactionsView() {
 
   const tolls = useTolls({ ...scope, page, pageSize: PAGE_SIZE, sortBy, sortDir });
   const summary = useTollSummary(scope.vehicleId);
+  const fleet = useFleetSummary();
   const vehicles = useVehicleConfig();
   const vehicleNames = useMemo(
     () => new Map((vehicles.data ?? []).map((vehicle) => [vehicle.id, vehicle.name])),
@@ -117,7 +118,7 @@ export function TransactionsView() {
     <div className="space-y-6">
       <PageHeader
         title="Transactions"
-        description={isHttpMode ? "Calculated toll crossings. Open a row for the charge basis and related trip." : "Calculated toll crossings from GPS and transponder detections."}
+        description="Toll spend and trip count cover the selected date range. Open a transaction to see its charge and related trip."
         actions={
           <Button variant="outline" onClick={() => void exportCsv()} disabled={exporting}>
             <Download aria-hidden />
@@ -126,16 +127,21 @@ export function TransactionsView() {
         }
       />
 
-      <DataState data={summary.data} error={summary.error} onRetry={() => void summary.mutate()} rows={2} loadingLabel="Loading toll summary">
-        {(stats) => (
-          <section aria-label="Toll summary" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <KpiCard label="Toll expense" value={formatCurrency(stats.totalTollExpense, stats.currency, stats.costs)} icon={Wallet} tone="blue" />
+      <section aria-label="Toll summary" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <DataState data={fleet.data} error={fleet.error} onRetry={() => void fleet.mutate()} rows={1} loadingLabel="Loading fleet metrics">
+          {(stats) => <>
+            <KpiCard label="Toll spend" value={formatCurrency(stats.totalTollExpense, stats.currency, stats.costs)} icon={Wallet} tone="blue" wrapValue />
+            <KpiCard label="Trips" value={formatInteger(stats.totalTrips)} icon={Route} tone="blue" />
+          </>}
+        </DataState>
+        <DataState data={summary.data} error={summary.error} onRetry={() => void summary.mutate()} rows={1} loadingLabel="Loading transaction metrics">
+          {(stats) => <>
             <KpiCard label="Transactions" value={formatInteger(stats.totalTolls)} hint={isHttpMode ? undefined : `${formatInteger(stats.gpsTolls)} GPS-detected`} icon={Receipt} tone="mint" />
             <KpiCard label="Average toll" value={formatCurrency(stats.averageToll, stats.currency)} hint={`Highest ${formatCurrency(stats.highestToll, stats.currency)}`} icon={Gauge} tone="lavender" />
             {!isHttpMode && <KpiCard label="Uncertain" value={formatInteger(stats.uncertainTolls)} hint="Needs review" icon={AlertTriangle} tone="peach" />}
-          </section>
-        )}
-      </DataState>
+          </>}
+        </DataState>
+      </section>
 
       <div className="flex flex-col gap-4">
         <Tabs value={view} onValueChange={(value) => changeView(value as TransactionView)}>

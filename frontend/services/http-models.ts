@@ -24,6 +24,14 @@ export interface ApiSummary {
   total_vehicles: number;
 }
 
+export type ApiHeadlines = Pick<ApiSummary, 'total_trips' | 'total_tolls' | 'total_vehicles' |
+  'total_toll_cost' | 'currency' | 'totals_by_currency'> & {
+  total_distance_km: number;
+  toll_trips: number;
+  failed_trips: number;
+  high_cost_tolls: number;
+};
+
 export interface ApiVehicle {
   vehicle_id: string;
   name?: string;
@@ -183,8 +191,8 @@ export function mapTrip(row: ApiTrip): Trip {
     priceRange: row.status === 'completed' && range ? displayRanges([range])[0] : null,
     tollChargeRanges: row.toll_charge_ranges && displayRanges(row.toll_charge_ranges),
     startTime: start, endTime: end,
-    originName: row.origin_name ?? positionLabel(row.start_coordinates, 'Trip start'),
-    destinationName: row.destination_name ?? positionLabel(row.end_coordinates, 'Trip end'),
+    originName: row.origin_name?.trim() || positionLabel(row.start_coordinates, 'Unknown origin'),
+    destinationName: row.destination_name?.trim() || positionLabel(row.end_coordinates, 'Unknown destination'),
     durationMinutes: (row.duration_seconds ?? (Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0)) / 60,
     distanceKm: row.distance_km ?? 0,
     tollCount: row.status === 'completed' ? row.toll_count ?? null : null,

@@ -32,6 +32,9 @@ DEFAULT_API_URL = (
 
 STOP_RADIUS_M = 75.0
 MIN_STOP_MINUTES = 15.0
+SHORT_BRIDGE_GAP = timedelta(minutes=30)
+MAX_BRIDGE_GAP = timedelta(hours=24)
+BRIDGE_RESUME_RADIUS_KM = 2.0
 
 # Cruise speed km/h for estimating GPS silence, and fallback provider type.
 CLASSES = {
@@ -434,8 +437,11 @@ def split_vehicle(points: list[Point], vehicle_id: str, config: dict,
     for start, end in absorbed:
         if merged:
             left, middle = merged[-1]
-            gap = points[start].timestamp - points[middle - 1].timestamp
-            if gap <= timedelta(minutes=30):
+            before, after = points[middle - 1], points[start]
+            gap = after.timestamp - before.timestamp
+            if gap <= SHORT_BRIDGE_GAP or (
+                gap <= MAX_BRIDGE_GAP and km(before, after) <= BRIDGE_RESUME_RADIUS_KM
+            ):
                 decision, calls, tickets = ("awaiting_pricing", 0, [])
                 if bridge_guard is not None:
                     decision, calls, tickets = bridge_guard(info(left, middle), info(start, end))
@@ -453,7 +459,7 @@ def split_vehicle(points: list[Point], vehicle_id: str, config: dict,
                     merged[-1] = (left, end)
                     continue
             else:
-                decisions[start] = "gap_over_30_minutes"
+                decisions[start] = "bridge_gap_over_24_hours" if gap > MAX_BRIDGE_GAP else "bridge_resume_too_far"
         merged.append((start, end))
 
     trips = []
@@ -613,6 +619,20 @@ def ticket(event):
     return "ticket" in kind or "closed" in kind or any(
         isinstance(event.get(key), dict) for key in ("entry", "exit", "start", "end")
     )
+
+
+def missing_id_from_pair(event):
+    """Use the ordered plaza IDs when a ticket has no provider event ID."""
+    if field(event, "id", "tollId") is not None:
+        return None
+    entry = event.get("entry") or event.get("start")
+    exit = event.get("exit") or event.get("end")
+    if isinstance(entry, dict) and isinstance(exit, dict):
+        entry_id = field(entry, "id", "tollId", "plazaId")
+        exit_id = field(exit, "id", "tollId", "plazaId")
+        if entry_id is not None and exit_id is not None:
+            return str(entry_id), str(exit_id)
+    return None
 
 
 def ticket_endpoint(event, points, entry):
@@ -814,14 +834,19 @@ class TollGuruRun:
                 and ticket_endpoint(edge, trip["points"], not left) is not None
             )
 
-        if clear(a, True) and clear(b, False):
-            return "prefilter_clear", 0, []
         left, right = bridge_side(a["points"], reverse=True), bridge_side(b["points"])
-        reply, calls = self.price(point_csv(left + right), a["tollguru_type"], a["trip_id"])
+        bridge_csv = point_csv(left + right)
+        gap = right[0].timestamp - left[-1].timestamp
+        if gap <= SHORT_BRIDGE_GAP and clear(a, True) and clear(b, False):
+            _, _, cached = self.cached(bridge_csv, a["tollguru_type"], a["trip_id"])
+            if cached is None:
+                return "prefilter_clear", 0, []
+        reply, calls = self.price(bridge_csv, a["tollguru_type"], a["trip_id"])
         events = toll_events(reply)
         if events is None:
             return "bridge_deferred", calls, []
         intervals = []
+        seen_pairs = set()
         for event in events:
             if not ticket(event):
                 continue
@@ -829,6 +854,12 @@ class TollGuruRun:
             if entry is not None and exit is not None and entry < exit and (
                 ticket_endpoint(event, right, True) is None and ticket_endpoint(event, left, False) is None
             ):
+                pair_id = missing_id_from_pair(event)
+                if pair_id is not None:
+                    occurrence = (pair_id, entry, exit)
+                    if occurrence in seen_pairs:
+                        continue
+                    seen_pairs.add(occurrence)
                 intervals.append((entry, exit))
         return ("ticket_bridge_merged" if intervals else "no_crossing_ticket"), calls, intervals
 
