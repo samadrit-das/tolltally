@@ -34,7 +34,6 @@ data/
 /frontend/data/*
 !/frontend/data/mock-data.ts
 *.parquet
-*.csv
 *.jsonl
 
 # Generated outputs

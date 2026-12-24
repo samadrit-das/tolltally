@@ -1,117 +1,97 @@
 # GPS and Vehicle Dataset — Day 1 Data Check
 
-**Project:** TollTally Engineering Challenge  
-**Date:** 2026-12-10  
-**Status:** Awaiting local dataset analysis. **No statistics below are asserted as measured.**
+**Project** TollTally Engineering Challenge
+
+**Status** Completed from the local vehicle CSV, four monthly GPS Parquet files, and archived TollGuru evidence.
 
 ## 1. Supplied inputs
 
-From the engineering brief:
+The vehicle CSV supplies truck configuration. All four Parquet files contain mixed vehicle IDs with the same schema. `vehicle_id` is a string, `timestamp` is a UTC timestamp at millisecond precision, and `latitude` and `longitude` are doubles.
 
-| File                       | Expected contents                                                        | Purpose                                             |
-| -------------------------- | ------------------------------------------------------------------------ | --------------------------------------------------- |
-| `vehicles.csv`             | Vehicle IDs, truck type and size/configuration                           | Vehicle identification and toll class configuration |
-| Monthly `.parquet` file(s) | `vehicle_id`, UTC `timestamp`, `latitude`, `longitude` for many vehicles | GPS history used to construct trips                 |
+| GPS input | Raw rows | Vehicles present | UTC date coverage |
+| --- | ---: | ---: | --- |
+| `gps_2026-09.parquet` | 7,064,401 | 71 | Sep 3–30 |
+| `gps_2026-10.parquet` | 7,852,305 | 66 | Oct 1–31 |
+| `gps_2026-11.parquet` | 6,483,407 | 63 | Nov 1–30 |
+| `gps_2026-12.parquet` | 505,005 | 52 | Dec 1–3 |
 
-Read the dataset's `README.md` before running imports; inspect actual column names/types before applying assumptions.
+All dates are in 2026. The September–November files were in the local downloads, and the December file is in `data/`. The raw December GPS continues until 00:43:33 UTC on December 3. The reporting window requested for the fleet ends on December 2.
 
-## 2. Dataset overview (fill from processing output)
+## 2. Dataset overview
 
-| Metric                               | Observed value |
-| ------------------------------------ | -------------- |
-| Number of vehicle CSV input rows     | TODO           |
-| Unique vehicle IDs in CSV            | TODO           |
-| Number of GPS vehicle IDs            | TODO           |
-| Vehicle IDs missing from vehicle CSV | TODO           |
-| GPS records before cleaning          | TODO           |
-| GPS records accepted after cleaning  | TODO           |
-| Number of UTC calendar dates         | TODO           |
-| Earliest GPS timestamp (UTC)         | TODO           |
-| Latest GPS timestamp (UTC)           | TODO           |
-| Exact duplicate vehicle rows         | TODO           |
-| Conflicting vehicle IDs              | TODO           |
-| Exact duplicate GPS points           | TODO           |
-| Invalid/missing coordinates          | TODO           |
-| Invalid timestamps                   | TODO           |
-| Out-of-order timestamps              | TODO           |
-| Suspicious GPS gaps                  | TODO           |
-| Suspicious GPS jumps                 | TODO           |
+| Metric | Observed value |
+| --- | ---: |
+| Vehicle CSV input rows | 71 |
+| Unique valid vehicle IDs in CSV | 71 |
+| Unique vehicle IDs in GPS | 71 |
+| GPS vehicle IDs missing from the vehicle CSV | 0 |
+| Configured vehicles without GPS | 0 |
+| Raw GPS rows | 21,905,118 |
+| Accepted GPS rows after validation and deduplication | 21,905,118 |
+| UTC calendar dates with GPS | 92 |
+| Earliest GPS timestamp | `2026-09-03T00:00:00Z` |
+| Latest GPS timestamp | `2026-12-03T00:43:33Z` |
+| Exact duplicate vehicle rows | 0 |
+| Conflicting vehicle IDs | 0 |
+| Invalid vehicle rows | 0 |
+| GPS rows missing a vehicle ID | 0 |
+| Exact duplicate GPS points | 0 |
+| Invalid or missing GPS coordinates | 0 |
+| GPS rows with either coordinate equal to zero | 0 |
+| Missing or invalid GPS timestamps | 0 |
+| GPS timestamps that went backwards within a vehicle's source-file order | 0 |
+| GPS gaps longer than five minutes | 497,849 |
+| GPS legs with implied speed above 160 km/h | 599 |
+
+The vehicle figures come from the repository's CSV processor. Parquet schemas and row counts were checked with PyArrow. The GPS audit scanned the four files locally with DuckDB and measured exact duplicates across the full input. Its accepted-point count is for import validation, before any trip-engine filtering. [Vehicle processor](../backend/processors/vehicles_processor.py) · [GPS processor](../backend/processors/gps_processor.py)
 
 ## 3. Vehicle CSV checks
 
-1. Parse CSV; check required `vehicle_id` and inspect available vehicle configuration columns.
-2. Trim whitespace around fields that need it; preserve meaningful ID formatting.
-3. Remove additional **exact duplicate rows** from the clean output, and report the original row numbers.
-4. Flag records with the same vehicle ID but conflicting configurations; do not silently choose one.
-5. Mark records invalid only when required data is absent or a supported schema constraint is violated.
-6. Produce `valid`, `duplicate`, `conflict`, and `invalid` counts. Keep the issue report separate from the clean output.
-
-**Observed vehicle issues:** TODO — inspect the real CSV and enter examples with row numbers (avoid exposing personal or confidential data in public reports).
+The processor accepted all 71 rows. The file contains **39 `3AxlesTruck`** and **32 `5AxlesTruck`** records. The `height`, `weight`, and `length` fields are zero for every record, beginning on line 2. Those fields provide no usable dimensions for this sample. The truck type still supplies the axle class.
 
 ## 4. GPS Parquet checks
 
-| Check                                                           | Decision                                                         |
-| --------------------------------------------------------------- | ---------------------------------------------------------------- |
-| Missing vehicle ID                                              | Mark invalid; exclude from clean GPS output                      |
-| Invalid/non-finite latitude or longitude                        | Mark invalid; exclude from clean output                          |
-| Latitude outside `[-90, 90]` or longitude outside `[-180, 180]` | Mark invalid                                                     |
-| Exact duplicate (`vehicle_id`, timestamp, latitude, longitude)  | Keep one, record duplicate count                                 |
-| Out-of-order timestamps                                         | Record issue before sorting; sort per vehicle ascending          |
-| Coordinate `(0, 0)`                                             | Flag for review, not automatically invalid on geographic grounds |
-| Long reporting gap                                              | Flag as possible coverage gap; retain points                     |
-| Implausible jump/speed                                          | Flag as possible GPS noise; do not silently discard              |
-| Multiple vehicles mixed in one file                             | Group by `vehicle_id`                                            |
-| Date segmentation                                               | Group by **UTC** calendar day                                    |
+The audit excluded missing vehicle IDs, invalid timestamps, non-finite or out-of-range coordinates, and zero coordinates. It kept the first occurrence of each exact `(vehicle_id, timestamp, latitude, longitude)` tuple. It checked source order per vehicle within each file before sorting.
 
-**Initial heuristic thresholds (not confirmed from the dataset):** GPS gap > 5 minutes; implied travel speed > 160 km/h. Review them after measuring the real sampling frequency and geographic context.
+Gap and speed counts compare consecutive accepted observations per vehicle across the four files, including between months. The speed check uses straight-line distance and positive elapsed time. Both checks flag records for review and keep those points eligible for import. A gap over five minutes is a coverage flag. Trip detection applies its own stop criteria. [Trip detection contract](api.md#detection-and-calculation)
 
 ## 5. GPS reporting frequency
 
-For each vehicle:
+Median intervals use consecutive distinct timestamps. Vehicle suffixes identify the sampled records without publishing full IDs in this table.
 
-1. Sort timestamps.
-2. Calculate intervals between consecutive distinct timestamps.
-3. Report median and typical interval, plus large-gap count.
-4. Compare a few vehicles to check whether sampling rate is consistent.
+| Vehicle suffix | Accepted GPS points | Median interval | Largest gap | Gaps over 5 min |
+| --- | ---: | ---: | --- | ---: |
+| 6953 | 621,790 | 6 s | 16 h 33 m 19 s | 5,047 |
+| 7338 | 335,298 | 6 s | 3 d 13 h 50 m 7 s | 4,980 |
+| 9333 | 51 | 6 s | 21 h 24 m 57 s | 3 |
+| 3844 | 113,938 | 6 s | 68 d 3 h 5 m 2 s | 2,529 |
 
-| Vehicle ID | GPS points | Typical interval | Largest gap | Notes |
-| ---------- | ---------: | ---------------- | ----------- | ----- |
-| TODO       |       TODO | TODO             | TODO        | TODO  |
-
-**Overall finding:** TODO — determine whether sampling is roughly seconds, minutes, or variable. Do not claim an interval until calculated.
+Across the 71 vehicles, the per-vehicle median ranged from **5 seconds to 301 seconds**. Short intervals while a tracker is reporting can coexist with long gaps in the same vehicle's history.
 
 ## 6. Grouping and preparation for trip processing
 
-- Group records by vehicle ID and UTC day.
-- Preserve a chronological sequence of locations for each vehicle.
-- **Do not treat a UTC midnight boundary as necessarily ending a trip.** Consider adjacent days when the later trip splitter needs to preserve a continuous journey.
-- The future trip-processing module will detect stops and handle ticket tolls without cutting between entry and exit.
+Group observations by vehicle and sort chronologically. Use UTC calendar days for reporting. Preserve adjacent days during trip detection so a journey crossing midnight can keep its original endpoints. Use verified ticket entry and exit evidence to protect a trip boundary when available. [Trip detection contract](api.md#detection-and-calculation)
 
 ## 7. Database import decision
 
-The processing modules are database-independent. The database layer will later insert clean records into local MongoDB. Duplicate detection against records already in MongoDB must be handled separately using stable keys/indexes; the file processors only detect duplicates within their current input.
-
-**Initial MongoDB collections:** `vehicles`, `gps_points`, `trips`, `tolls`, `api_responses`.
+The Python processors validate and normalize the inputs. MongoDB enforces stable keys on import so repeated uploads can be deduplicated against stored records. The core collections are `vehicles`, `gps_points`, `trips`, `tolls`, and `api_responses`. [Database schema](database.md)
 
 ## 8. First TollGuru GPS Tracks API test
 
-**Status:** TODO — API test not performed as part of this document.
+The Day 1 notes record HTTP **400** with `UNSUPPORTED_MAP_PROVIDER`, followed by HTTP **500** with `ROUTING_ERROR` during GPS route processing. The exact request, input row count, and a successful response from that first test are unavailable in the retained materials. Offline diagnostics found stationary stretches and long gaps in the December sample, but the failure's cause remains unverified. [Day 1 update](../updates/day-1.md#5-api-testing-and-debugging--in-progress) · [Offline trace diagnostics](accuracy.md#offline-trace-diagnostics-for-921744111967402-on-2026-12-02)
 
-| Field                        | Result                                      |
-| ---------------------------- | ------------------------------------------- |
-| Selected vehicle             | TODO                                        |
-| UTC day                      | TODO                                        |
-| CSV row count                | TODO                                        |
-| Vehicle configuration sent   | TODO                                        |
-| HTTP response code           | TODO                                        |
-| Toll count                   | TODO                                        |
-| Total toll cost and currency | TODO                                        |
-| Returned route geometry      | TODO                                        |
-| Full response saved at       | `results/first-api-response.json` (pending) |
+A later successful response was verified in the local `tolltally.api_responses.json` export. Its body provides the following evidence.
+
+| Field | Archived result |
+| --- | --- |
+| Departure time | `2026-12-01T19:29:01Z` |
+| Vehicle class returned | `5AxlesTruck` |
+| Provider body status | `OK` |
+| Toll events | 1 |
+| Tag total and provider minimum | USD 6.50 each |
+| Route geometry | Encoded polyline present |
+| Original vehicle ID, request row count, and HTTP status | Unavailable in this response-only export |
 
 ## 9. Findings and decisions
 
-- **Confirmed by assignment:** GPS data is supplied monthly in Parquet files containing all vehicles together; vehicle metadata comes from `vehicles.csv`.
-- **Chosen processing approach:** Remove exact duplicates from clean output, preserve issue reports, retain suspicious GPS points with warnings until further evaluation.
-- **Unknown until measured:** Dataset size, duplicate rates, timestamp representation, sampling frequency, geographic coverage and number of valid trips.
-- **Next step:** Run processors, replace every `TODO` with actual measured results, and note any threshold changes.
+All 71 configured trucks appear in the raw GPS. The input checks accepted all 21,905,118 points, but the gap and speed counts show why accepted rows alone are an incomplete measure of route coverage. Keep validation and trip heuristics separate, and use saved provider responses when investigating a pricing difference.
