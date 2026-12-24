@@ -1,17 +1,23 @@
-import argparse, hashlib, json, os, sys, threading, time
+﻿import argparse, csv, hashlib, json, os, sys, threading, time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from bson.decimal128 import Decimal128
 from pymongo import MongoClient
 from ingestion.gps_ingestion import load_gps, load_gps_records, normalize_gps_batches
 from ingestion.invoice_ingestion import load_invoices, load_invoice_records, load_invoice_timezones
+from ingestion.identifiers import identifier
+from ingestion.verification import load_evidence
 from quality.data_quality import QualityLog
 from trip_processing.trip_processor import process_trips
+from trip_processing.trip_adapter import ticket_bridge_pricing
 from toll_processing.toll_calculator import price_trip
-from reconciliation.status_classifier import reconcile, build_reconcile_index
+from reconciliation.status_classifier import MISMATCH_STATUSES, reconcile, build_reconcile_index, trip_candidate_event_ids
+from reconciliation.saved_gps import confirm_saved_gps
 from database.mongodb import Store
 from reporting.excel_report import generate, generate_csv
 import config
@@ -84,9 +90,16 @@ class ProgressBar:
 def load_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8")) if path else []
 
-def apply_known_invoice_timezones(args,invoice_db,invoice_collection):
+def apply_known_invoice_timezones(args,invoice_db,invoice_collection,client=None):
     """Use the reviewed local-clock correction for the known October invoice collection."""
     known_source=(invoice_db=="tollmatch" and invoice_collection=="tollmatch_ivoices_raw")
+    if not known_source and client is not None and invoice_collection == "tollmatch_invoices_raw":
+        source = client[invoice_db][invoice_collection]
+        # A normalized snapshot can contain any feed. Identify the reviewed one
+        # by its original source records before reinterpreting a UTC label.
+        known_source = all(source.find_one({"raw.transaction_id": tx, "raw.entry_time": clock}, {"_id": 1})
+                           for tx, clock in (("240263563640555", "2025-10-08 06:34:59+00:00"),
+                                             ("248426292271335", "2025-10-09 22:15:27+00:00")))
     if known_source and args.invoice_timezones is None:
         profile=Path(__file__).resolve().parent/"ingestion"/"october_invoice_timezones.json"
         args.invoice_timezones=load_invoice_timezones(profile)
@@ -97,19 +110,21 @@ def configs_from_invoices(invoices,vehicle_records=None):
     """Prefer imported fleet configuration, then use invoice toll class as fallback."""
     result={}
     for record in vehicle_records or []:
-        unit=record.get("vehicle_id") or record.get("unit")
-        if unit: result[str(unit).strip()]={k:v for k,v in record.items() if k!="_id"}
+        unit=identifier(record.get("vehicle_id")) or identifier(record.get("unit"))
+        if unit: result[unit]={k:v for k,v in record.items() if k!="_id"}
     for row in invoices:
         unit,vehicle_class=row.get("unit"),row.get("toll_class")
         if unit and vehicle_class and unit not in result:
-            result[unit]={"vehicle_type":str(vehicle_class).strip()}
+            result[unit]={"vehicle_type":str(vehicle_class).strip(),"vehicle_type_source":"invoice_class"}
     return result
 
-def stable_run_id(gps,invoice):
+def stable_run_id(gps,invoice,gps_timezone=None):
     h=hashlib.sha256()
     for p in (gps,invoice):
         with open(p,"rb") as f:
             for chunk in iter(lambda:f.read(1024*1024),b""): h.update(chunk)
+    if gps_timezone:
+        h.update(f"|gps_timezone:{gps_timezone}".encode())
     return "tm_"+h.hexdigest()[:24]
 
 def stable_records_run_id(gps,invoice):
@@ -174,11 +189,11 @@ def configs_from_vehicle_and_classes(vehicle_records=None,invoice_classes=None):
     """Prefer imported fleet configuration, then use aggregated invoice toll classes as fallback."""
     result={}
     for record in vehicle_records or []:
-        unit=record.get("vehicle_id") or record.get("unit")
-        if unit: result[str(unit).strip()]={k:v for k,v in record.items() if k!="_id"}
+        unit=identifier(record.get("vehicle_id")) or identifier(record.get("unit"))
+        if unit: result[unit]={k:v for k,v in record.items() if k!="_id"}
     for unit,vehicle_class in (invoice_classes or {}).items():
         if unit and vehicle_class and unit not in result:
-            result[unit]={"vehicle_type":str(vehicle_class).strip()}
+            result[unit]={"vehicle_type":str(vehicle_class).strip(),"vehicle_type_source":"invoice_class"}
     return result
 
 def detect_units_from_summaries(unit_summaries,vehicle_configs,run_id):
@@ -215,6 +230,7 @@ def build_trip_docs(trips,run_id,events_by_trip=None,gps_ref_source=None):
         doc=dict(trip)
         gps=doc.pop("gps_points",[])
         meta=doc.pop("tollguru",None)
+        doc.pop("_bridge_response",None)
         doc.pop("engine_warnings",None)
         doc["run_id"]=run_id
         doc["engine_warning_count"]=len(trip.get("engine_warnings",[]))
@@ -320,7 +336,8 @@ def price_existing_trips(store, run_id, args):
             if str(unit).isdigit(): candidates.append(int(unit))
             raw=list(client[database][collection].find({unit_field:{"$in":candidates}}))
             local_quality=QualityLog(run_id)
-            pts,_=normalize_gps_batches([raw],unit,local_quality,field_map=field_map)
+            pts,_=normalize_gps_batches([raw],unit,local_quality,field_map=field_map,
+                                        default_timezone=args.gps_timezone)
             return item,pts,local_quality.rows
 
         gps_cache={}
@@ -379,19 +396,25 @@ def price_existing_trips(store, run_id, args):
         store.update_run(run_id,run)
 
         db,collection,count,headers=Store.discover_invoice_collection(client,args.source_db,args.invoice_collection,args.invoice_db,config.MONGO_DB,args.gps_collection)
+        apply_known_invoice_timezones(args, db, collection, client)
         store.prepare_reconciliation_stage(run_id,{**run,"stage":"matching_invoices"},clear_invoices=not (db==args.trips_db and collection=="tollmatch_invoices_raw"))
-        used=set(); rec_index=build_reconcile_index(events,trips); counts=Counter(); offset=0; invalid=0
+        gaps=list(store.db.tollmatch_gps_gaps.find({"run_id":run_id}, {"_id":0}))
+        invoices=[]; invalid=0
         match_bar=ProgressBar("[3/3] Comparing invoices")
-        match_bar.update(0,count)
         for batch in Store.iter_invoice_batches(client,db,collection,batch_size=args.invoice_batch_size):
-            inv,stats=load_invoice_records(batch,quality,headers=headers,index_offset=offset,timezones=args.invoice_timezones)
-            rec,_=reconcile(inv,events,trips,[],run_id,config.MATCH_WINDOW_MINUTES,
-                            {t["vehicle_id"]:True for t in trips},used=used,return_unbilled=False,index=rec_index)
-            counts.update(r["status"] for r in rec)
-            store.save_reconciliation_batch(run_id,[] if db==args.trips_db and collection=="tollmatch_invoices_raw" else inv,rec)
-            offset+=len(inv); invalid+=stats.get("invalid_rows",0); match_bar.update(offset,max(offset,count))
+            inv,stats=load_invoice_records(batch,quality,headers=headers,index_offset=len(invoices),timezones=args.invoice_timezones)
+            invoices.extend(inv)
+            invalid+=stats.get("invalid_rows",0)
+            match_bar.update(len(invoices),max(len(invoices),count))
+        offset=len(invoices)
+        gps_inputs=run.get("inputs") or {}
+        gps_source=((gps_inputs["gps_database"],gps_inputs["gps_collection"],None)
+                    if gps_inputs.get("gps_database") and gps_inputs.get("gps_collection")
+                    else (store.db.name,"tollmatch_gps_raw",run_id))
+        rec,unbilled=reconcile_with_gps(store,args,invoices,events,trips,gaps,run_id,gps_source)
+        counts=Counter(r["status"] for r in rec)
+        store.save_reconciliation_batch(run_id,[] if db==args.trips_db and collection=="tollmatch_invoices_raw" else invoices,rec)
         match_bar.update(offset,offset); match_bar.finish()
-        unbilled=[e for e in events if e.get("event_id") not in used]
         invoice_stats={"records_received":offset,"invalid_rows":invalid,"source_headers":headers}
         run.update({"status":"completed","stage":"completed","completed_at":datetime.now(timezone.utc),
                     "pricing_summary":summary,"statistics":{"trip_count":len(trips),"toll_event_count":len(events),
@@ -409,6 +432,39 @@ def price_existing_trips(store, run_id, args):
     finally:
         client.close()
 
+def reconcile_with_gps(store, args, invoices, events, trips, gaps, run_id, source=None, points=None):
+    index = build_reconcile_index(events, trips, gaps)
+    ids = trip_candidate_event_ids(invoices, index, config.MATCH_WINDOW_MINUTES, args.evidence[0])
+    raw_points = confirm_saved_gps(store, trips, events, ids, invoices, source,
+                                   default_timezone=args.gps_timezone)
+    return reconcile(invoices, events, trips, gaps, run_id, config.MATCH_WINDOW_MINUTES,
+                     evidence=args.evidence, gps_points=points if points is not None else raw_points)
+
+
+def write_status_changes(path, saved, comparisons):
+    previous = {row["record_id"]: row for row in saved}
+    by_transaction = {}
+    for row in saved:
+        transaction = row["transaction_id"]
+        by_transaction[transaction] = None if transaction in by_transaction else row
+    fields = ("transaction_id", "unit_id", "toll_timestamp", "billed_amount", "previous_status",
+              "status", "previous_reason", "match_reason_code", "match_reason",
+              "previous_event_id", "matched_toll_event_id", "gps_distance_meters", "expected_rate")
+    changed = 0
+    with Path(path).open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        for row in comparisons:
+            old = previous.get(row["record_id"]) or by_transaction.get(row["transaction_id"])
+            if old and old["status"] == row["status"]:
+                continue
+            writer.writerow({**row, "previous_status": old["status"] if old else None,
+                             "previous_reason": old.get("match_reason") if old else None,
+                             "previous_event_id": old.get("matched_toll_event_id") if old else None})
+            changed += 1
+    return changed
+
+
 def compare_saved_tolls(store, args, start, end):
     """Compare invoices against persisted pricing, save the results and export the report."""
     run_id = args.run_id
@@ -420,8 +476,7 @@ def compare_saved_tolls(store, args, start, end):
     if not trips:
         raise ValueError(f"No saved trips found for run {run_id} in {store.db.name}")
     events = list(store.db.tollmatch_toll_events.find(scope, {"_id": 0}))
-    priced_units = {trip["vehicle_id"]: True for trip in trips if trip.get("pricing_status") == "completed"}
-    if not events and not priced_units:
+    if not events and not any(trip.get("pricing_status") == "completed" for trip in trips):
         raise ValueError(f"No saved pricing found for run {run_id}. Price the trips before comparing invoices.")
     gaps = list(store.db.tollmatch_gps_gaps.find(scope, {"_id": 0}))
     for rows, fields in ((events, ("timestamp",)), (gaps, ("previous_timestamp", "next_timestamp"))):
@@ -431,7 +486,6 @@ def compare_saved_tolls(store, args, start, end):
                 if isinstance(value, datetime) and value.tzinfo is None:
                     row[field] = value.replace(tzinfo=timezone.utc)
     for event in events:
-        priced_units[event["unit_id"]] = True
         if isinstance(event.get("amount"), Decimal128):
             event["amount"] = event["amount"].to_decimal()
 
@@ -455,7 +509,7 @@ def compare_saved_tolls(store, args, start, end):
             collection = "tollmatch_invoices_raw"
         database, collection, _, headers = Store.discover_invoice_collection(
             store.client, args.source_db, collection, database, config.MONGO_DB, args.gps_collection)
-        apply_known_invoice_timezones(args,database,collection)
+        apply_known_invoice_timezones(args,database,collection, store.client)
         if reviewed_october_run and collection == "tollmatch_invoices_raw" and database == store.db.name:
             apply_known_invoice_timezones(args, "tollmatch", "tollmatch_ivoices_raw")
         source = store.client[database][collection]
@@ -474,9 +528,31 @@ def compare_saved_tolls(store, args, start, end):
     if not invoices:
         raise ValueError("No invoices found for this comparison.")
 
-    comparisons, unbilled = reconcile(
-        invoices, events, trips, gaps, run_id, config.MATCH_WINDOW_MINUTES, priced_units)
+    source = ((inputs["gps_database"], inputs["gps_collection"], None)
+              if inputs.get("gps_database") and inputs.get("gps_collection")
+              else (store.db.name, "tollmatch_gps_raw", run_id))
+    comparisons, unbilled = reconcile_with_gps(store, args, invoices, events, trips, gaps, run_id, source)
     counts = dict(Counter(row["status"] for row in comparisons))
+    changes = None
+    if args.changes_csv:
+        previous = store.reconciliation_for_run(run_id)
+        selected = {row["transaction_id"] for row in comparisons}
+        changes = write_status_changes(args.changes_csv,
+                                       [row for row in previous if row["transaction_id"] in selected], comparisons)
+    if args.preview:
+        print(json.dumps({
+            "run_id": run_id, "trips": len(trips), "toll_events": len(events), "invoice_rows": len(comparisons),
+            "linked_invoice_rows": sum(row["matched_toll_event_id"] is not None for row in comparisons),
+            "gps_supported_invoice_rows": sum(row["gps_confirmed"] for row in comparisons),
+            "gps_confirmed_toll_events": sum(bool(event.get("gps_confirmed")) for event in events),
+            "match_types": dict(Counter(row["match_type"] for row in comparisons)),
+            "reason_codes": dict(Counter(row["match_reason_code"] for row in comparisons)),
+            "status_changes": changes,
+            "mismatch_amount": sum(row["delta"] or Decimal(0) for row in comparisons
+                                   if row["status"] in MISMATCH_STATUSES),
+            "review_reasons": dict(Counter(row["match_reason"] for row in comparisons if row["status"] == "Review")),
+        }, indent=2, default=str))
+        return
     for row in comparisons:
         if row["status"] == "Unassigned":
             quality.add("missing_tag_mapping", row["record_id"], row["unit_id"],
@@ -525,10 +601,12 @@ def main(argv=None):
     ap.add_argument("--source-db",default=config.MONGO_SOURCE_DB,help="MongoDB database containing GPS inputs (default: tollmatch)")
     ap.add_argument("--trips-db",help="Database containing saved trips for --price-existing-trips or --compare-only (defaults to --source-db)")
     ap.add_argument("--gps-collection",default=config.MONGO_GPS_COLLECTION,help="MongoDB GPS collection (default: tollmatch_gps_raw)")
+    ap.add_argument("--gps-timezone", help="IANA timezone for naive GPS times; per-record time_zone/timezone takes precedence")
     ap.add_argument("--invoice-db",help="MongoDB database containing invoices; auto-discovered when omitted")
     ap.add_argument("--invoice-collection",default=config.MONGO_INVOICE_COLLECTION or None,help="MongoDB invoice collection; auto-detected when omitted")
     ap.add_argument("--invoice-timezone-map",help="JSON timezone rules for the invoice source")
     ap.add_argument("--from",dest="from_date"); ap.add_argument("--to",dest="to_date"); ap.add_argument("--toll-zones"); ap.add_argument("--rate-table")
+    ap.add_argument("--trip-geofences", help="GeoJSON facility polygons for identifying trip-ending stays")
     ap.add_argument("--vehicle-batch-size",type=int,default=config.VEHICLE_BATCH_SIZE,help="Number of vehicles per trip-calculation batch (default: 10)")
     ap.add_argument("--trip-workers",type=int,default=config.TRIP_WORKERS,help="Number of vehicles to process in parallel for trip detection (default: 4)")
     ap.add_argument("--query-batch-size",type=int,default=config.QUERY_BATCH_SIZE,help="MongoDB cursor batch size when streaming GPS per vehicle (default: 5000)")
@@ -539,11 +617,22 @@ def main(argv=None):
                     help="Price the latest saved trips (or --run-id), then compare them with discovered invoices")
     mode.add_argument("--compare-only",action="store_true",
                       help="Compare invoices against saved toll events for --run-id, save results and export CSV and Excel")
+    ap.add_argument("--preview", action="store_true", help="Summarize --compare-only results without writing")
+    ap.add_argument("--changes-csv", help="Write a row-level diff against the run's saved results in compare-only mode")
+    ap.add_argument("--evidence", help="Reviewed JSON crosswalk, transaction billing and transponder evidence")
     ap.add_argument("--pricing-workers",type=int,default=int(os.getenv("TOLLMATCH_WORKERS","5")),
                     help="Parallel TollGuru request workers for saved trips (default: TOLLMATCH_WORKERS or 5)")
     ap.add_argument("--gps-workers",type=int,default=5,
                     help="Parallel vehicle GPS loads for saved trips (default: 5)")
     args=ap.parse_args(argv)
+    if args.gps_timezone:
+        try:
+            ZoneInfo(args.gps_timezone)
+        except (ValueError, ZoneInfoNotFoundError):
+            ap.error(f"Unknown IANA timezone for --gps-timezone: {args.gps_timezone}")
+    if (args.preview or args.changes_csv) and not args.compare_only:
+        ap.error("--preview and --changes-csv require --compare-only")
+    args.evidence = load_evidence(args.evidence)
     args.invoice_timezones=load_invoice_timezones(args.invoice_timezone_map) if args.invoice_timezone_map else None
     args.trips_db=args.trips_db or args.source_db
     if config.GAP_FLAG_MINUTES <= 0 or config.MATCH_WINDOW_MINUTES <= 0: raise ValueError("Gap and matching thresholds must be positive")
@@ -600,13 +689,14 @@ def main(argv=None):
                     invoice_database,invoice_collection,estimated_invoice_count,invoice_headers=Store.discover_invoice_collection(
                         source_client,args.source_db,args.invoice_collection,args.invoice_db,config.MONGO_DB,args.gps_collection
                     )
-                    apply_known_invoice_timezones(args,invoice_database,invoice_collection)
+                    apply_known_invoice_timezones(args,invoice_database,invoice_collection,source_client)
                     invoice_classes=Store.invoice_vehicle_classes(source_client,invoice_database,invoice_collection,invoice_headers)
                 except ValueError as exc:
                     # Allow GPS unit detection, trip calculation, saving trips, and pricing to run first.
                     invoice_database=None; invoice_collection=None; invoice_error=exc
                 run_id=args.run_id or Store.compute_mongo_run_id(
-                    source_client,args.source_db,args.gps_collection,invoice_database,invoice_collection,start,end
+                    source_client,args.source_db,args.gps_collection,invoice_database,invoice_collection,start,end,
+                    args.gps_timezone
                 )
                 quality=QualityLog(run_id)
                 vehicle_configs=configs_from_vehicle_and_classes(vehicle_source,invoice_classes)
@@ -627,9 +717,10 @@ def main(argv=None):
                 print(f"Warning: {args.source_db}.{args.gps_collection} has no index on '{uf}' (~{estimated_gps_count:,} docs). Per-vehicle queries will scan the collection until indexed: db.{args.gps_collection}.createIndex({{{uf}: 1, {tf}: 1}})",file=sys.stderr,flush=True)
         else:
             with Spinner("[1/6] Loading GPS and input data"):
-                run_id=args.run_id or stable_run_id(args.gps,args.invoice)
+                run_id=args.run_id or stable_run_id(args.gps,args.invoice,args.gps_timezone)
                 quality=QualityLog(run_id)
-                gps_rows,grouped,gps_stats=load_gps(args.gps,quality,start=start,end=end)
+                gps_rows,grouped,gps_stats=load_gps(args.gps,quality,start=start,end=end,
+                                                    default_timezone=args.gps_timezone)
                 invoices,invoice_stats=load_invoices(args.invoice,quality,args.invoice_timezones)
                 estimated_gps_count=len(gps_rows)
                 estimated_invoice_count=len(invoices)
@@ -641,11 +732,14 @@ def main(argv=None):
 
         if args.invoice_timezone_map:
             input_description["invoice_timezone_map"] = str(Path(args.invoice_timezone_map).resolve())
+        if args.gps_timezone:
+            input_description["gps_timezone"] = args.gps_timezone
         run={"run_id":run_id,"status":"running","stage":"detecting_units","started_at":started_at,"completed_at":None,
              "inputs":input_description,"statistics":{"gps":gps_stats,"invoice":invoice_stats},
              "gap_flag_minutes":config.GAP_FLAG_MINUTES,"matching_window_minutes":config.MATCH_WINDOW_MINUTES,
              "pricing_summary":{"completed":0,"incomplete":0},
-             "rate_table_path":args.rate_table,"toll_zone_path":args.toll_zones}
+             "rate_table_path":args.rate_table,"toll_zone_path":args.toll_zones,
+             "trip_geofence_path":args.trip_geofences}
 
         # Stage 2/6: Save all detected units (name + ID) to MongoDB before trip detection.
         current_stage="saving_units"
@@ -683,7 +777,9 @@ def main(argv=None):
                 source_client,args.source_db,args.gps_collection,
                 raw_ids_by_unit[unit_id],gps_field_map,batch_size=args.query_batch_size
             )
-            pts,unit_stats=normalize_gps_batches(batches,unit_id,local_q,field_map=gps_field_map,now=now_utc,start=start,end=end)
+            pts,unit_stats=normalize_gps_batches(
+                batches, unit_id, local_q, field_map=gps_field_map, now=now_utc, start=start, end=end,
+                default_timezone=args.gps_timezone)
             with gps_totals_lock:
                 for k in gps_totals:
                     gps_totals[k]+=unit_stats[k]
@@ -715,12 +811,15 @@ def main(argv=None):
             })
             store.save_unit_trips(run_id,unit_doc,unit_trip_docs,unit_gap_docs,format_quality_docs(quality),run)
 
-        trips,gaps=process_trips(grouped,vehicle_configs,run_id,quality,config.GAP_FLAG_MINUTES,
-                                 load_json(args.toll_zones),workers=args.trip_workers,
-                                 unit_names=unit_names,on_unit_complete=save_unit,
-                                 units_list=units_list,
-                                 gps_loader=load_one_unit_gps if query_mode else None,
-                                 unit_point_counts=unit_point_counts)
+        with TemporaryDirectory(prefix="tollmatch-ticket-") as bridge_cache:
+            trips,gaps=process_trips(grouped,vehicle_configs,run_id,quality,config.GAP_FLAG_MINUTES,
+                                     load_json(args.toll_zones),workers=args.trip_workers,
+                                     trip_geofences=load_json(args.trip_geofences) if args.trip_geofences else None,
+                                     unit_names=unit_names,on_unit_complete=save_unit,
+                                     units_list=units_list,
+                                     gps_loader=load_one_unit_gps if query_mode else None,
+                                     unit_point_counts=unit_point_counts,
+                                     bridge_pricing=ticket_bridge_pricing(config.TOLLGURU_API_URL, config.TOLLGURU_API_KEY, bridge_cache))
         if query_mode:
             gps_stats["records_received"]=gps_totals["received"]
             gps_stats["valid_records"]=gps_totals["valid"]
@@ -773,37 +872,30 @@ def main(argv=None):
         current_stage="invoice_matching"
         if invoice_error is not None:
             raise invoice_error
-        pricing_by_unit={unit:True for unit in units_list}
-        for trip,meta in zip(trips,pricing):
-            if meta["status"]!="completed": pricing_by_unit[trip["vehicle_id"]]=False
         if query_mode:
-            used_event_ids=set()
-            rec_index=build_reconcile_index(events,trips)
-            status_counter=Counter()
             invoice_offset=0
             invalid_invoices=0
             reading_invoices_raw=(invoice_database==config.MONGO_DB and invoice_collection=="tollmatch_invoices_raw")
             store.prepare_reconciliation_stage(run_id,{**run,"stage":"matching_invoices"},clear_invoices=not reading_invoices_raw)
-            match_bar=ProgressBar("[5/6] Streaming & matching invoices")
+            match_bar=ProgressBar("[5/6] Loading invoices")
             match_bar.update(0,estimated_invoice_count)
             for raw_batch in Store.iter_invoice_batches(source_client,invoice_database,invoice_collection,batch_size=args.invoice_batch_size):
                 inv_batch,batch_stats=load_invoice_records(raw_batch,quality,headers=invoice_headers,index_offset=invoice_offset,
                                                            timezones=args.invoice_timezones)
-                rec_batch,_=reconcile(inv_batch,events,trips,gaps,run_id,config.MATCH_WINDOW_MINUTES,pricing_by_unit,
-                                      used=used_event_ids,return_unbilled=False,index=rec_index)
-                for row in rec_batch:
-                    if row["status"]=="Unassigned":
-                        quality.add("missing_tag_mapping",row["record_id"],row.get("unit_id"),"Invoice has no usable unit/tag relationship","retained_unassigned")
-                status_counter.update(row["status"] for row in rec_batch)
-                store.save_reconciliation_batch(run_id,[] if reading_invoices_raw else inv_batch,rec_batch)
+                invoices.extend(inv_batch)
                 invoice_offset+=len(inv_batch)
                 invalid_invoices+=batch_stats.get("invalid_rows",0)
                 match_bar.update(invoice_offset,max(invoice_offset,estimated_invoice_count))
             match_bar.update(invoice_offset,invoice_offset)
             match_bar.finish()
-            unbilled=[e for e in events if e.get("event_id") not in used_event_ids]
+            rec,unbilled=reconcile_with_gps(store,args,invoices,events,trips,gaps,run_id,(args.source_db,args.gps_collection,None))
+            for row in rec:
+                if row["status"]=="Unassigned":
+                    quality.add("missing_tag_mapping",row["record_id"],row.get("unit_id"),"Invoice has no usable unit/tag relationship","retained_unassigned")
+            if invoices:
+                store.save_reconciliation_batch(run_id,[] if reading_invoices_raw else invoices,rec)
             invoice_stats.update({"records_received":invoice_offset,"invalid_rows":invalid_invoices})
-            reconciliation_summary=dict(status_counter)
+            reconciliation_summary=dict(Counter(row["status"] for row in rec))
             invoice_rows_count=invoice_offset
             completed_at=datetime.now(timezone.utc)
             stats={"gps":gps_stats,"invoice":invoice_stats,"unit_count":len(unit_docs),"trip_count":len(trips),"gap_count":len(gaps),
@@ -816,7 +908,7 @@ def main(argv=None):
                 store.finalize_reconciliation_stage(run_id,unbilled,format_quality_docs(quality),run)
         else:
             match_bar=ProgressBar("[5/6] Matching with invoices")
-            rec,unbilled=reconcile(invoices,events,trips,gaps,run_id,config.MATCH_WINDOW_MINUTES,pricing_by_unit,progress=match_bar.update)
+            rec,unbilled=reconcile(invoices,events,trips,gaps,run_id,config.MATCH_WINDOW_MINUTES,progress=match_bar.update,evidence=args.evidence,gps_points=grouped)
             match_bar.finish()
             for row in rec:
                 if row["status"]=="Unassigned":

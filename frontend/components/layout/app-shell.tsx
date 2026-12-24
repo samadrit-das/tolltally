@@ -3,14 +3,21 @@
 import { usePathname } from 'next/navigation';
 import { useState, type ReactNode } from 'react';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
-import { findNavItem } from '@/lib/navigation';
+import { isNavPath, isTollMatchPath, NAV_ITEMS } from '@/lib/navigation';
+import { cn } from '@/lib/utils';
 import { SidebarNav } from './sidebar-nav';
+import { TollMatchSidebar } from './tollmatch-sidebar';
 import { Topbar } from './topbar';
 
 export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const currentItem = findNavItem(pathname);
+  const tollMatch = isTollMatchPath(pathname);
+  const items = NAV_ITEMS.map((item) => ({ ...item, active: isNavPath(pathname, item.href) }));
+  const closeMenu = () => setMobileNavOpen(false);
+  const renderSidebar = (onNavigate?: () => void) => tollMatch
+    ? <TollMatchSidebar pathname={pathname} onNavigate={onNavigate} />
+    : <SidebarNav items={items} onNavigate={onNavigate} />;
 
   return (
     <div className="flex min-h-screen bg-background">
@@ -21,21 +28,22 @@ export function AppShell({ children }: { children: ReactNode }) {
         Skip to content
       </a>
 
-      <aside className="hidden w-64 shrink-0 border-r border-sidebar-border bg-sidebar md:sticky md:top-0 md:flex md:h-screen md:flex-col">
-        <SidebarNav pathname={pathname} />
+      <aside className={cn('hidden w-64 shrink-0 border-r border-sidebar-border md:sticky md:top-0 md:flex md:h-screen md:flex-col',
+        tollMatch ? 'bg-soft-mint/45' : 'bg-sidebar')}>
+        {renderSidebar()}
       </aside>
 
       <Sheet open={mobileNavOpen} onOpenChange={setMobileNavOpen}>
-        <SheetContent side="left" className="w-72 bg-sidebar p-0">
-          <SheetTitle className="sr-only">Main navigation</SheetTitle>
-          <SidebarNav pathname={pathname} onNavigate={() => setMobileNavOpen(false)} />
+        <SheetContent side="left" className={cn('w-72 p-0', tollMatch ? 'bg-soft-mint' : 'bg-sidebar')}>
+          <SheetTitle className="sr-only">{tollMatch ? 'TollMatch navigation' : 'TollTally navigation'}</SheetTitle>
+          {renderSidebar(closeMenu)}
         </SheetContent>
       </Sheet>
 
       <div className="flex min-w-0 flex-1 flex-col">
         <Topbar
-          title={currentItem.label}
-          showDateRange={currentItem.usesDateRange}
+          tollMatch={tollMatch}
+          showDateRange={!tollMatch && Boolean(items.find((item) => item.active)?.usesDateRange)}
           onOpenMenu={() => setMobileNavOpen(true)}
         />
         <main id="main-content" className="flex-1 px-4 py-6 md:px-8">

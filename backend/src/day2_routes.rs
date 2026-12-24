@@ -173,13 +173,14 @@ pub(crate) async fn detect(
         ids.sort_unstable();
     }
     let scope = reporting_window(&request)?;
-    let minimum = request.min_trip_km.unwrap_or(1.0);
-    if !minimum.is_finite() || !(0.0..=1000.0).contains(&minimum) {
+    let requested_minimum = request.min_trip_km.unwrap_or(1.0);
+    if !requested_minimum.is_finite() || !(0.0..=1000.0).contains(&requested_minimum) {
         return Err(error(
             StatusCode::BAD_REQUEST,
             "min_trip_km must be between 0 and 1000",
         ));
     }
+    let minimum = requested_minimum.max(1.0);
     for p in &request.protected_intervals {
         if !ids.contains(&p.vehicle_id) {
             return Err(error(
@@ -296,7 +297,8 @@ async fn detect_vehicle(
     let mut points: Vec<(DateTime<Utc>, Value)> = Vec::new();
     // Use the same input and learned stop threshold for overlapping requests.
     let cursor = gps_collection.find(doc! { "vehicle_id": &vehicle_id })
-        .projection(doc! {"_id": 0, "timestamp_exact": 1, "timestamp_utc": 1, "timestamp": 1, "latitude": 1, "longitude": 1})
+        .projection(doc! {"_id": 0, "timestamp_exact": 1, "timestamp_utc": 1, "timestamp": 1, "latitude": 1, "longitude": 1,
+            "speed_mph":1,"speed_kmh":1,"speed_kph":1,"ignition_on":1,"ignition":1,"engine_on":1,"engine_status":1})
         .await;
     let mut cursor = match cursor {
         Ok(c) => c,
@@ -322,7 +324,13 @@ async fn detect_vehicle(
                 if !lat.is_finite() || !lon.is_finite() {
                     continue;
                 }
-                points.push((ts, api::gps_point(&vehicle_id, ts, lat, lon)));
+                let mut point = api::gps_point(&vehicle_id, ts, lat, lon);
+                for key in ["speed_mph", "speed_kmh", "speed_kph", "ignition_on", "ignition", "engine_on", "engine_status"] {
+                    if let Some(value) = record.get(key).and_then(|value| serde_json::to_value(value).ok()) {
+                        point[key] = value;
+                    }
+                }
+                points.push((ts, point));
             }
             Ok(None) => break,
             Err(e) => {

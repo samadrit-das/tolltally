@@ -5,9 +5,11 @@ from bson.decimal128 import Decimal128
 from pymongo import MongoClient, ASCENDING, UpdateOne
 from pymongo.errors import BulkWriteError
 from datetime import datetime, timezone
+from ingestion.identifiers import identifier
+from ingestion.gps_ingestion import MOTION_FIELDS
 
 _GPS_FIELD_ALIASES = {
-    "unit": ("unit", "unit_id", "vehicle_id", "vehicle"),
+    "unit": ("unit", "unit_id", "vehicle_id", "vehicle", "transponder_id"),
     "latitude": ("latitude", "lat"),
     "longitude": ("longitude", "lon", "lng"),
     "gps_timestamp": ("gps_timestamp", "timestamp", "time", "recorded_at"),
@@ -209,6 +211,10 @@ class Store:
                     if key!="_id" and key not in seen_keys:
                         seen_keys.add(key); sample_keys.append(key)
         field_map={canonical:Store._match_field_name(sample_keys,aliases) for canonical,aliases in _GPS_FIELD_ALIASES.items()}
+        for key in MOTION_FIELDS:
+            match = Store._match_field_name(sample_keys, (key,))
+            if match:
+                field_map[key] = match
         name_field=Store._match_field_name(sample_keys,_UNIT_NAME_ALIASES)
         if name_field:
             field_map["name"]=name_field
@@ -240,7 +246,7 @@ class Store:
         merged={}
         for row in db[gps_collection].aggregate(pipeline,allowDiskUse=True):
             raw_id=row["_id"]
-            unit_id=str(raw_id).strip()
+            unit_id=identifier(raw_id)
             if not unit_id:
                 continue
             entry=merged.get(unit_id)
@@ -287,6 +293,7 @@ class Store:
         unit_field=field_map["unit"]
         query={unit_field:raw_unit_ids[0]} if len(raw_unit_ids)==1 else {unit_field:{"$in":list(raw_unit_ids)}}
         projection={"_id":1,unit_field:1,field_map["latitude"]:1,field_map["longitude"]:1,field_map["gps_timestamp"]:1}
+        projection.update({field_map[key]: 1 for key in MOTION_FIELDS if key in field_map})
         cursor=client[source_db][gps_collection].find(query,projection).batch_size(max(1,int(batch_size)))
         batch=[]
         try:
@@ -389,7 +396,8 @@ class Store:
             cursor.close()
 
     @staticmethod
-    def compute_mongo_run_id(client,source_db,gps_collection,invoice_db=None,invoice_collection=None,start=None,end=None):
+    def compute_mongo_run_id(client,source_db,gps_collection,invoice_db=None,invoice_collection=None,start=None,end=None,
+                             gps_timezone=None):
         """Compute a stable run ID from collection counts and boundary _ids without reading all docs."""
         digest=hashlib.sha256()
         def add_coll(db_name,coll_name):
@@ -403,6 +411,8 @@ class Store:
         add_coll(source_db,gps_collection)
         add_coll(invoice_db,invoice_collection)
         digest.update(f"{start.isoformat() if start else ''}|{end.isoformat() if end else ''}".encode())
+        if gps_timezone:
+            digest.update(f"|gps_timezone:{gps_timezone}".encode())
         return "tm_"+digest.hexdigest()[:24]
 
     @staticmethod

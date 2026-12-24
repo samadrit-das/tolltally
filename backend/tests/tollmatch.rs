@@ -123,6 +123,24 @@ async fn live_dashboard_matches_filtered_reconciliation_csv() {
     );
     assert_eq!(get_json("reconciliation", &filter).await["total"], expected);
 
+    let insights = get_json("insights", &filter).await;
+    assert_eq!(insights["totals"]["invoice_count"], expected);
+    for category in insights["types"].as_array().unwrap() {
+        let kind = category["type"].as_str().unwrap();
+        let grouped_query = format!("{filter}&match_types={kind}&limit=200");
+        let invoice_page = get_json("reconciliation", &grouped_query).await;
+        assert_eq!(invoice_page["total"], category["count"], "{kind}");
+        let groups = get_json("match-types", &grouped_query).await;
+        assert!(groups["items"].as_array().unwrap().iter().all(|row| row["type"] == kind));
+        if groups["total"].as_u64().unwrap() <= 200 {
+            let counted: u64 = groups["items"].as_array().unwrap().iter()
+                .map(|row| row["invoice_count"].as_u64().unwrap()).sum();
+            assert_eq!(counted, category["count"].as_u64().unwrap(), "{kind}");
+        }
+    }
+    assert!(get_json("plazas", &filter).await["items"].is_array());
+    assert_eq!(get("match-types", "?match_types=unknown").send().await.unwrap().status(), 400);
+
     let units = get_json("units", &filter).await;
     let unit = units["items"]
         .as_array()

@@ -1,48 +1,51 @@
 'use client';
 
 import Link from 'next/link';
-import { Gauge } from 'lucide-react';
-import { NAV_ITEMS } from '@/lib/navigation';
+import type { LucideIcon } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { WorkspaceBrand } from './workspace-brand';
+
+export interface SidebarItem {
+  href: string;
+  label: string;
+  icon: LucideIcon;
+  active: boolean;
+}
 
 interface SidebarNavProps {
-  pathname: string;
+  items: SidebarItem[];
+  tollMatch?: boolean;
   onNavigate?: () => void;
 }
 
-export function SidebarNav({ pathname, onNavigate }: SidebarNavProps) {
+export function SidebarNav({ items, tollMatch = false, onNavigate }: SidebarNavProps) {
   return (
-    <nav aria-label="Main" className="flex h-full flex-col gap-6 p-4">
-      <div className="flex items-center gap-3 px-2 pt-2">
-        <span className="flex size-9 items-center justify-center rounded-xl bg-primary text-primary-foreground">
-          <Gauge className="size-5" aria-hidden />
-        </span>
-        <span className="text-base font-semibold tracking-tight text-sidebar-foreground">TollTally</span>
+    <div className="flex h-full flex-col gap-6 overflow-y-auto p-4">
+      <div className="pt-2">
+        <WorkspaceBrand tollMatch={tollMatch} onNavigate={onNavigate} />
       </div>
 
-      <ul className="flex flex-col gap-1">
-        {NAV_ITEMS.map((item) => {
-          const active = item.href === '/' ? pathname === '/' : pathname.startsWith(item.href);
-          const Icon = item.icon;
-          return (
-            <li key={item.href}>
+      <nav aria-label={tollMatch ? 'TollMatch navigation' : 'TollTally navigation'}>
+        <ul className="flex flex-col gap-1">
+          {items.map(({ href, label, icon: Icon, active }) => (
+            <li key={href}>
               <Link
-                href={item.href}
+                href={href}
                 onClick={onNavigate}
                 aria-current={active ? 'page' : undefined}
                 className={cn(
-                  'flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors',
-                  'text-sidebar-foreground hover:bg-sidebar-accent',
+                  'flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium text-sidebar-foreground transition-colors',
+                  tollMatch ? 'hover:bg-soft-mint' : 'hover:bg-sidebar-accent',
                   active && 'bg-card text-sidebar-accent-foreground surface-card',
                 )}
               >
-                <Icon className={cn('size-4', active ? 'text-primary' : 'text-muted-foreground')} aria-hidden />
-                {item.label}
+                <Icon className={cn('size-4', active ? (tollMatch ? 'text-soft-mint-foreground' : 'text-link') : 'text-muted-foreground')} aria-hidden />
+                {label}
               </Link>
             </li>
-          );
-        })}
-      </ul>
-    </nav>
+          ))}
+        </ul>
+      </nav>
+    </div>
   );
 }

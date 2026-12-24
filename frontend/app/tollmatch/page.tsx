@@ -1,8 +1,11 @@
 ﻿import type { Metadata } from 'next';
-import { TollMatchRuns } from '@/components/tollmatch/run-views';
+import { TollMatchOverview } from '@/components/tollmatch/overview';
 
-export const metadata: Metadata = { title: 'TollMatch' };
+export const metadata: Metadata = { title: { absolute: 'TollMatch' } };
 
-export default function TollMatchPage() {
-  return <TollMatchRuns />;
+export default async function TollMatchPage({
+  searchParams,
+}: { searchParams: Promise<{ run?: string; from?: string; to?: string }> }) {
+  const { run, from, to } = await searchParams;
+  return <TollMatchOverview selected={run} scope={{ from, to }} />;
 }

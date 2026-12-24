@@ -1,0 +1,32 @@
+{
+  "plazas": [
+    {
+      "agency": "HCTRA",
+      "invoice_plaza_code": "13C-BLUNB",
+      "direction": "NB",
+      "provider_toll_id": "112300800",
+      "verified": true,
+      "latitude": 29.814557,
+      "longitude": -97.761253,
+      "source": "TxDOT Austin Area Toll Roads Map, SH 130 Segments 5 and 6. Saved GPS brackets all 25 passages for this TollGuru ID in the northbound direction."
+    },
+    {
+      "agency": "HCTRA",
+      "invoice_plaza_code": "13C-BLUSB",
+      "direction": "SB",
+      "provider_toll_id": "112300900",
+      "verified": true,
+      "latitude": 29.815414,
+      "longitude": -97.76201,
+      "source": "TxDOT Austin Area Toll Roads Map, SH 130 Segments 5 and 6. Saved GPS brackets all 41 passages for this TollGuru ID in the southbound direction."
+    },
+    {
+      "agency": "HCTRA",
+      "invoice_plaza_code": "13C-BLUSB-01",
+      "direction": "SB",
+      "provider_toll_id": null,
+      "verified": false,
+      "source": "October invoice 248426292271335. The same row's plaza code is 13C-BLUNB. TxDOT's public map omits this lane suffix."
+    }
+  ]
+}

@@ -7,7 +7,7 @@ import type { FacilityActivity } from '@/types';
 const MIN_RADIUS = 6;
 const RADIUS_SPAN = 14;
 
-export function TollActivityMap({ facilities }: { facilities: FacilityActivity[] }) {
+export function TollActivityMap({ facilities, countLabel = 'crossings' }: { facilities: FacilityActivity[]; countLabel?: string }) {
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -30,7 +30,7 @@ export function TollActivityMap({ facilities }: { facilities: FacilityActivity[]
         const title = document.createElement('strong');
         title.textContent = facility.name;
         const detail = document.createElement('div');
-        detail.textContent = `${facility.tollCount} crossings · ${facility.road}`;
+        detail.textContent = [`${facility.tollCount} ${countLabel}`, facility.road].filter(Boolean).join(' · ');
         popup.append(title, detail);
 
         L.circleMarker([facility.lat, facility.lng], {
@@ -52,13 +52,13 @@ export function TollActivityMap({ facilities }: { facilities: FacilityActivity[]
       cancelled = true;
       map?.remove();
     };
-  }, [facilities]);
+  }, [facilities, countLabel]);
 
   return (
     <div
       ref={containerRef}
       role="img"
-      aria-label="Map of toll facilities. Circle size reflects the number of crossings."
+      aria-label={`Map of toll facilities. Circle size reflects the number of ${countLabel}.`}
       className="h-80 w-full overflow-hidden rounded-lg border border-border"
     />
   );

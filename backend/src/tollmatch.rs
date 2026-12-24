@@ -13,6 +13,10 @@ use mongodb::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+
+#[path = "tollmatch_insights.rs"]
+mod insights;
 
 const INVOICES: &str = "tollmatch_reconciliation";
 const RUNS: &str = "tollmatch_pipeline_runs";
@@ -33,6 +37,9 @@ pub fn routes() -> Router<Database> {
     Router::new()
         .route("/tollmatch/fleets", get(runs))
         .route("/fleet/{id}/summary", get(summary))
+        .route("/fleet/{id}/insights", get(insights::overview))
+        .route("/fleet/{id}/match-types", get(insights::units_by_type))
+        .route("/fleet/{id}/plazas", get(insights::plazas))
         .route("/fleet/{id}/mismatches", get(mismatches))
         .route("/fleet/{id}/reconciliation", get(reconciliation))
         .route("/fleet/{id}/reconciliation.csv", get(export))
@@ -53,6 +60,9 @@ struct Filters {
     direction: Option<String>,
     page: Option<u32>,
     limit: Option<u32>,
+    match_types: Option<String>,
+    unassigned: Option<bool>,
+    search: Option<String>,
 }
 
 impl Filters {
@@ -83,9 +93,13 @@ impl Filters {
         }
         if let Some(unit) = &self.unit {
             filter.insert("unit_id", unit);
+        } else if self.unassigned == Some(true) {
+            filter.insert("unit_id", Bson::Null);
         }
         if let Some(status) = &self.status {
-            if !MISMATCHES.contains(&status.as_str()) && status != "Matched" && status != "No GPS" {
+            if !MISMATCHES.contains(&status.as_str())
+                && !["Matched", "No GPS", "Review", "Refund"].contains(&status.as_str())
+            {
                 return Err(bad("Unknown reconciliation status"));
             }
             filter.insert("status", status);
@@ -256,10 +270,7 @@ async fn mismatches(
 ) -> Result<Json<Value>, Error> {
     let db = database(&db);
     run(&db, &id).await?;
-    let mut filter = filters.invoice_filter(&id)?;
-    let constraint = doc! {"status":{"$in":MISMATCHES.to_vec()}};
-    filter = doc! {"$and":[filter,constraint]};
-    paged(&db, INVOICES, filter, invoice_sort(&filters)?, &filters).await
+    insights::invoice_page(&db, &id, &filters, true).await
 }
 
 async fn reconciliation(
@@ -269,14 +280,47 @@ async fn reconciliation(
 ) -> Result<Json<Value>, Error> {
     let db = database(&db);
     run(&db, &id).await?;
-    paged(
-        &db,
-        INVOICES,
-        filters.invoice_filter(&id)?,
-        invoice_sort(&filters)?,
-        &filters,
-    )
-    .await
+    insights::invoice_page(&db, &id, &filters, false).await
+}
+
+async fn add_invoice_trip_context(
+    db: &Database,
+    run_id: &str,
+    invoices: &mut [Document],
+) -> Result<(), Error> {
+    let units: HashSet<_> = invoices.iter()
+        .filter(|row| row.get_str("matched_trip_id").is_err() && date(row, "toll_timestamp").is_some())
+        .filter_map(|row| row.get_str("unit_id").ok().map(str::to_owned))
+        .collect();
+    if units.is_empty() {
+        return Ok(());
+    }
+    let mut cursor = db.collection::<Document>(TRIPS)
+        .find(doc! {"run_id":run_id,"vehicle_id":{"$in":units.into_iter().collect::<Vec<_>>()}})
+        .projection(doc! {"_id":0,"vehicle_id":1,"trip_id":1,"start":1,"end":1})
+        .await.map_err(internal)?;
+    let mut by_unit = HashMap::<String, Vec<_>>::new();
+    while let Some(trip) = cursor.try_next().await.map_err(internal)? {
+        if let (Ok(unit), Ok(id), Some(start), Some(end)) = (
+            trip.get_str("vehicle_id"), trip.get_str("trip_id"), date(&trip, "start"), date(&trip, "end"),
+        ) {
+            by_unit.entry(unit.to_owned()).or_default().push((id.to_owned(), start, end));
+        }
+    }
+    for row in invoices.iter_mut().filter(|row| row.get_str("matched_trip_id").is_err()) {
+        let (Ok(unit), Some(time)) = (row.get_str("unit_id"), date(row, "toll_timestamp")) else {
+            continue;
+        };
+        let mut covering = by_unit.get(unit).into_iter().flatten().filter(|(_, start, end)| *start <= time && time <= *end);
+        if let Some((first, _, _)) = covering.next() {
+            if covering.next().is_some() {
+                row.insert("trip_context_ambiguous", true);
+            } else {
+                row.insert("covering_trip_id", first.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn export(
@@ -300,10 +344,23 @@ async fn export(
         "calculated_amount",
         "delta",
         "status",
+        "match_type",
+        "invoice_payment_method",
+        "tag_rate",
+        "plate_rate",
         "matched_trip_id",
         "matched_toll_event_id",
         "matched_plaza",
         "match_time_difference_seconds",
+        "gps_confirmed",
+        "gps_distance_meters",
+        "expected_rate",
+        "plaza_evidence",
+        "default_vehicle_class",
+        "vehicle_type_source",
+        "duplicate_candidate_event_id",
+        "duplicate_of_transaction_id",
+        "match_reason_code",
         "match_reason",
     ];
     let mut cursor = db

@@ -73,7 +73,7 @@ def _detect_unit_gaps(unit, points, unit_trips, run_id, quality, gap_minutes, zo
 
 def process_trips(grouped, vehicle_configs, run_id, quality, gap_minutes=15, toll_zones=None,
                   batch_size=None, on_batch=None, workers=1, unit_names=None, on_unit_complete=None,
-                  units_list=None, gps_loader=None, unit_point_counts=None):
+                  units_list=None, gps_loader=None, unit_point_counts=None, bridge_pricing=None, trip_geofences=None):
     zones = toll_zones or []
     units = sorted(units_list) if units_list is not None else sorted(grouped)
     total = len(units)
@@ -217,7 +217,8 @@ def process_trips(grouped, vehicle_configs, run_id, quality, gap_minutes=15, tol
                     unit_points = grouped[unit]
                     unit_count = len(unit_points)
                 if unit_points:
-                    unit_trips = reconstruct({unit: unit_points}, vehicle_configs)
+                    unit_trips = reconstruct({unit: unit_points}, vehicle_configs, bridge_pricing=bridge_pricing,
+                                             trip_geofences=trip_geofences)
                     if unit_trips and unit_trips[0].get("vehicle_type_source") == "default":
                         default_type = unit_trips[0]["tollguru_type"]
                         local_q.add("default_vehicle_type", f"vehicle:{unit}", unit,

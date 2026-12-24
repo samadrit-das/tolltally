@@ -16,6 +16,12 @@ export interface Run {
   inputs?: Record<string, unknown>;
 }
 
+export const runSelectorPath = '/tollmatch/fleets?limit=50';
+
+export function defaultRun(runs: Run[] = []) {
+  return runs.find((run) => run.status === 'completed' || run.stage === 'completed') ?? runs[0];
+}
+
 export interface Totals {
   invoice_count: number;
   billed: Amount;
@@ -33,6 +39,62 @@ export interface Summary {
   top_type: string | null;
 }
 
+export const matchTypes = [
+  { key: 'duplicate', label: 'Duplicates', tone: 'peach' },
+  { key: 'gps-rate', label: 'GPS+Rate Match', tone: 'mint' },
+  { key: 'max-toll', label: 'Max tolls', tone: 'peach' },
+  { key: 'misread', label: 'Misreads', tone: 'pink' },
+  { key: 'non-optimal-tag', label: 'Non optimal tag', tone: 'yellow' },
+  { key: 'plate-overcharge', label: 'Plate overcharge', tone: 'peach' },
+  { key: 'rate', label: 'Rate Match', tone: 'blue' },
+  { key: 'overpaid', label: 'Toll overpaid', tone: 'peach' },
+  { key: 'refund', label: 'Toll refund', tone: 'mint' },
+  { key: 'unassigned', label: 'Unassigned tolls', tone: 'lavender' },
+  { key: 'unmatched', label: 'Unmatched tolls', tone: 'pink' },
+  { key: 'violation', label: 'Violations', tone: 'pink' },
+  { key: 'no-gps', label: 'No GPS', tone: 'neutral' },
+  { key: 'review', label: 'Needs review', tone: 'neutral' },
+  { key: 'off-policy', label: 'Off-policy tolls', tone: 'yellow' },
+  { key: 'express-overcharge', label: 'Express lane overcharges', tone: 'peach' },
+  { key: 'misclassification', label: 'Misclassification', tone: 'pink' },
+  { key: 'potential-misuse', label: 'Potential misuse', tone: 'yellow' },
+  { key: 'other', label: 'Other', tone: 'neutral' },
+] as const;
+
+export type MatchType = typeof matchTypes[number]['key'];
+
+type ComparisonTotals = {
+  invoice_count: number;
+  billed: Amount;
+  expected: Amount;
+  priced_count: number;
+  overpaid: Amount;
+  refunds: Amount;
+};
+
+export interface Insights {
+  totals: ComparisonTotals | null;
+  vehicle_count: number;
+  matched_count: number;
+  linked_count: number;
+  types: { type: MatchType; count: number }[];
+  trend: (Pick<ComparisonTotals, 'billed' | 'expected' | 'priced_count'> & { date: string })[];
+}
+
+export interface UnitMatchGroup extends ComparisonTotals {
+  type: MatchType;
+  unit_id: string | null;
+  unit_name?: string;
+}
+
+export interface Plaza {
+  name: string;
+  agency: string;
+  lat: number;
+  lng: number;
+  count: number;
+}
+
 export interface Invoice {
   record_id: string;
   transaction_id: string;
@@ -48,7 +110,14 @@ export interface Invoice {
   delta: Amount;
   status: string;
   match_reason: string | null;
+  match_type?: MatchType;
+  gps_confirmed?: boolean;
+  invoice_payment_method?: 'tag' | 'plate' | null;
+  tag_rate?: Amount;
+  plate_rate?: Amount;
   matched_trip_id: string | null;
+  covering_trip_id?: string;
+  trip_context_ambiguous?: boolean;
   matched_toll_event_id: string | null;
   matched_plaza: string | null;
   match_time_difference_seconds: number | null;
@@ -134,4 +203,14 @@ export function exportUrl(id: string, scope: DateScope) {
 
 export function runHref(id: string, resource = '', scope: DateScope = {}, view?: string) {
   return pathWithQuery(`/tollmatch/${encodeURIComponent(id)}${resource}`, { ...scope, view });
+}
+
+export function matchTypesHref(id: string, scope: DateScope = {}, types: MatchType[] = []) {
+  return pathWithQuery(`/tollmatch/${encodeURIComponent(id)}/match-types`, {
+    ...scope, match_types: types.join(','),
+  });
+}
+
+export function overviewHref(id?: string, scope: DateScope = {}) {
+  return pathWithQuery('/tollmatch', { run: id, ...scope });
 }

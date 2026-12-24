@@ -96,3 +96,27 @@ The new October invoice profile converts the reviewed feed's mislabeled local ti
 The trip adapter now uses the unit's usable vehicle configuration and defaults to `5AxlesTruck` when none can be resolved. TollGuru receives the resulting type on the pricing request. Ticketed toll events now read their endpoint timestamps. A fresh run is required to produce 5-axle prices for this feed.
 
 I validated timezone conversion for all 2,979 invoice rows. The profile converted the Bluebonnet invoice for unit 1027 to October 10 at 03:15:27 UTC. A read-only preview with corrected invoice times, existing 3-axle event prices, and saved GPS gaps produced 54 Matched labels. That preview retains the matcher's existing plaza fallback. It is separate from the published run and does not represent fresh 5-axle pricing.
+
+## Read-only verification of the rerun with three matches
+
+Run `ticket-bridge-20261224-194854` used the normalized invoice collection and skipped the reviewed timezone profile. The two saved runs share all 4,900 unit/start/end trip intervals. All 3,013 toll events in the rerun fall inside their assigned trips. After timezone correction, 2,893 of 2,979 invoice lines fall inside a same-unit trip, 84 concern units with no saved trips, and two fall outside the saved trip windows for their units. The longer-stop regression test verifies that confirmed ticket endpoints on opposite sides of a stop can be priced as one trip.
+
+| Evidence or outcome | Invoice lines |
+| --- | ---: |
+| Linked to a calculated passage by unit, trip window and plaza | 2,003 |
+| Linked with a GPS point within 300 m and the configured five-minute GPS windows | 1,568 |
+| Needs review | 2,853 |
+| No GPS | 119 |
+| Invoice credits | 5 |
+| Duplicate | 2 |
+| Verified rate matches | 0 |
+
+The previous results reported 1,603 misreads and a $10,101.70 mismatch amount. The preview contributes $40.39 from two duplicate candidates. All 2,979 source transaction descriptions and invoice class fields are blank, and all 4,900 trips use the default five-axle class. Among the review records, 1,887 lack a comparable billed amount or independently supported reference rate, 851 lack a corroborating plaza event, and 113 show a rate difference under the unverified class. The remaining two review records have ambiguous or already-linked passage evidence.
+
+A tag ID identifies a transponder. A tag charge and a plate charge can have different rates for the same plaza and class. TollMatch compares against the explicit invoice billing method when available or uses a common rate when the two reference amounts agree. An equal comparison with nearby GPS is GPS+Rate Match. An equal comparison supported by time and plaza is Rate Match. [NTTA rate schedules](https://www.ntta.org/toll-rates), [PA Turnpike toll schedules](https://www.paturnpike.com/toll-calculator/toll-schedules), [TollGuru GPS Tracks API](https://cdn.tollguru.com/github/toll-api-docs/static-usa.html).
+
+Misreads require evidence of absence or misassignment. Max tolls, express overcharges and violations require the applicable agency charge rule. Tag optimization, plate overcharges, misclassification, misuse and off-policy tolls require the applicable eligibility, class, tag history or fleet route policy. A closed-road overpayment requires a verified extra charge between the entry and exit. The generic positive rate difference has its own metric.
+
+```powershell
+python main.py --compare-only --preview --run-id ticket-bridge-20261224-194854 --source-db tollmatch --trips-db tollmatch
+```

@@ -300,7 +300,7 @@ fn length_parts<'a>(
             .windows(2)
             .map(|pair| km(pair[0].position, pair[1].position))
             .sum::<f64>()
-            >= 0.1
+            >= 1.0
     };
     while points.last().unwrap().time - points[start].time > limit {
         let deadline = points[start].time + limit;
@@ -399,11 +399,35 @@ fn replacement(
         .into_iter()
         .filter_map(|key| left.get(key).cloned().map(|value| (key.into(), value)))
         .collect();
+    let (mut driving, mut idle, mut gap_count, mut gap_seconds) = (0.0, 0.0, 0, 0.0);
+    for pair in points.windows(2) {
+        let elapsed = (pair[1].time - pair[0].time).num_milliseconds() as f64 / 1000.0;
+        if elapsed >= 900.0 {
+            gap_count += 1;
+            gap_seconds += elapsed;
+        } else if km(pair[0].position, pair[1].position) > 0.020 {
+            driving += elapsed;
+        } else {
+            idle += elapsed;
+        }
+    }
+    for (instant, field, keys) in [
+        (first, "start_time", ["origin_stay_id", "origin_facility_id"]),
+        (last, "end_time", ["dest_stay_id", "dest_facility_id"]),
+    ] {
+        if let Some(source) = [left, right].into_iter()
+            .find(|source| source.get(field).and_then(api::timestamp) == Some(instant))
+        {
+            trip.extend(keys.into_iter().filter_map(|key| source.get(key).cloned().map(|value| (key.into(), value))));
+        }
+    }
     trip.extend(doc! {
         "trip_id": id, "start": start, "end": end, "start_time": as_bson(first), "end_time": as_bson(last),
         "date": first.date_naive().to_string(), "detection_date": first.date_naive().to_string(),
         "gps_points": points.len() as i64, "gps_point_count": points.len() as i64, "distance_km": distance,
         "duration_seconds": (last - first).num_milliseconds() as f64 / 1000.0,
+        "driving_seconds": driving, "idle_seconds":idle,
+        "gps_gap_count":gap_count,"gps_gap_seconds":gap_seconds,
         "tollguru_type": kind, "source_hash": api::fingerprint(&[&csv, kind]), "gps_csv": csv,
         "bookmarked": left.get_bool("bookmarked").unwrap_or(false) || right.get_bool("bookmarked").unwrap_or(false),
         "length_stops": stops.iter().filter(|t| **t > first && **t < last)
@@ -499,6 +523,9 @@ async fn guard_pair(
     left: &Document,
     right: &Document,
 ) -> Result<Option<Document>, Error> {
+    if right.get_document("boundary_before").ok().and_then(|stop| stop.get_str("kind").ok()) == Some("discontinuity") {
+        return Ok(None);
+    }
     let vehicle = left.get_str("vehicle_id").map_err(api::internal)?;
     let left_id = left.get_str("trip_id").map_err(api::internal)?;
     let right_id = right.get_str("trip_id").map_err(api::internal)?;

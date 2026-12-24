@@ -4,7 +4,6 @@ import {
   LayoutDashboard,
   Receipt,
   Route,
-  ScanLine,
   SlidersHorizontal,
   Search,
   Truck,
@@ -33,13 +32,6 @@ export const NAV_ITEMS: NavItem[] = [
     description: 'Calculated toll transactions across the fleet',
     icon: Receipt,
     usesDateRange: true,
-  },
-  {
-    href: '/tollmatch',
-    label: 'TollMatch',
-    description: 'Reconcile invoice charges with calculated tolls',
-    icon: ScanLine,
-    usesDateRange: false,
   },
   {
     href: '/trips',
@@ -85,10 +77,10 @@ export const NAV_ITEMS: NavItem[] = [
   },
 ];
 
-export function findNavItem(pathname: string): NavItem {
-  return (
-    NAV_ITEMS.find((item) => item.href === pathname) ??
-    NAV_ITEMS.find((item) => item.href !== '/' && pathname.startsWith(item.href)) ??
-    NAV_ITEMS[0]
-  );
+export function isTollMatchPath(pathname: string) {
+  return pathname === '/tollmatch' || pathname.startsWith('/tollmatch/');
+}
+
+export function isNavPath(pathname: string, href: string) {
+  return pathname === href || (href !== '/' && pathname.startsWith(`${href}/`));
 }

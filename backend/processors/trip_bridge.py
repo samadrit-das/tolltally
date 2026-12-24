@@ -33,7 +33,8 @@ def main():
     result = split_vehicle(points, vehicle_id, config, protected,
                            min_trip_km=float(payload.get('min_trip_km', 1.0)),
                            recover_verified_ticket_segments=payload.get('recover_verified_ticket_segments') is True,
-                           length_stop_allowed=length_stop_allowed)
+                           length_stop_allowed=length_stop_allowed,
+                           geofences=payload.get('trip_geofences'))
     trips = []
     # Attribute cleaning issues to the trip whose time window contains the raw point.
     starts = [utc(trip['start']) for trip in result['trips']]

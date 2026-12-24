@@ -9,25 +9,28 @@ import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { refreshAllData } from '@/hooks/use-tolltally';
 import { api, isHttpMode } from '@/services/api';
+import { cn } from '@/lib/utils';
+import { WorkspaceBrand } from './workspace-brand';
 
 interface TopbarProps {
-  title: string;
+  tollMatch: boolean;
   showDateRange: boolean;
   onOpenMenu: () => void;
 }
 
-export function Topbar({ title, showDateRange, onOpenMenu }: TopbarProps) {
+export function Topbar({ tollMatch, showDateRange, onOpenMenu }: TopbarProps) {
   return (
-    <header className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 border-b border-border bg-background/90 px-4 py-3 backdrop-blur md:px-8">
-      <div className="flex items-center gap-3">
+    <header className={cn('sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 border-b border-border bg-background/90 px-4 py-3 backdrop-blur md:px-8',
+      tollMatch && 'md:hidden')}>
+      <div className="flex items-center gap-2 md:hidden">
         <Button variant="outline" size="icon" className="md:hidden" onClick={onOpenMenu} aria-label="Open navigation">
           <Menu aria-hidden />
         </Button>
-        <p className="text-sm font-medium md:hidden">{title}</p>
+        <WorkspaceBrand tollMatch={tollMatch} />
       </div>
       <div className="flex flex-wrap items-center gap-2">
         {showDateRange ? <DateRangePicker /> : null}
-        {!isHttpMode && <DemoMenu />}
+        {!tollMatch && !isHttpMode && <DemoMenu />}
       </div>
     </header>
   );

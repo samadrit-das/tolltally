@@ -11,7 +11,18 @@ from unittest.mock import patch
 PROCESSORS = Path(__file__).resolve().parents[1] / "processors"
 sys.path.insert(0, str(PROCESSORS))
 
-from trip_engine import Point, TollGuruRun, clean_points, detect_stops, km, point_csv, split_vehicle, vehicle_class
+from trip_engine import (
+    Point, Stop, TollGuruRun, clean_points, detect_stops, km, merge_facility_stays,
+    point_csv, split_vehicle, vehicle_class,
+)
+
+
+def facility(kind, center=40.014):
+    south, north = center-.002, center+.002
+    return {"type": "Feature", "properties": {"id": kind, "kind": kind},
+            "geometry": {"type": "Polygon", "coordinates": [[
+                [-74.003, south], [-73.997, south], [-73.997, north], [-74.003, north], [-74.003, south],
+            ]]}}
 
 
 class TripEngineTests(unittest.TestCase):
@@ -40,7 +51,7 @@ class TripEngineTests(unittest.TestCase):
         start = datetime(2026, 12, 1, tzinfo=timezone.utc)
         rows = [{"vehicle_id": "v", "latitude": 40 + i * .02 + (0.01 if i >= 300 else 0),
                  "longitude": -74, "timestamp": (
-                     start + timedelta(minutes=i * 2 + (1 if i >= 300 else 0))
+                     start + timedelta(minutes=i * 2 + (15 if i >= 300 else 0))
                  ).isoformat()} for i in range(751)]
         payload = {"vehicle_id": "v", "vehicle_config": {"vehicle_type": "5AxlesTruck"}, "points": rows}
         bridge = subprocess.run([sys.executable, "-B", str(PROCESSORS / "trip_bridge.py")],
@@ -52,41 +63,74 @@ class TripEngineTests(unittest.TestCase):
         self.assertTrue(any(warning["type"] == "no_safe_stop_within_24_hours"
                             for warning in result["warnings"]))
 
-    def test_fixed_dwell_accepts_seventy_five_meters_for_fifteen_minutes(self):
+    def test_facility_class_distinguishes_delivery_from_rest_stop(self):
         start = datetime(2026, 12, 1, tzinfo=timezone.utc)
-        for dwell in (14, 15):
-            with self.subTest(dwell=dwell):
-                pings = [(0, 40), (2, 40.007), (4, 40.014),
-                         (7, 40.0146), (10, 40.0146), (13, 40.0146), (16, 40.0146),
-                         (4 + dwell, 40.0146), (5 + dwell, 40.020),
-                         (6 + dwell, 40.027), (7 + dwell, 40.034)]
+        for kind, expected in (("customer", 2), ("rest_area", 1), ("truck_stop", 1)):
+            with self.subTest(kind=kind):
+                pings = [(0, 40), (2, 40.007), *[(minute, 40.014) for minute in (4, 14, 24, 34, 44, 49)],
+                         (51, 40.020), (53, 40.027), (55, 40.034)]
                 points = [Point("v", lat, -74, start + timedelta(minutes=minute)) for minute, lat in pings]
-                result = split_vehicle(points, "v", {"vehicle_type": "5AxlesTruck"}, [])
+                result = split_vehicle(points, "v", {"vehicle_type": "5AxlesTruck"}, [], geofences=[facility(kind)])
                 self.assertEqual(result["threshold_minutes"], 15)
-                self.assertEqual(len(result["trips"]), 1 if dwell == 14 else 2)
+                self.assertEqual(len(result["trips"]), expected)
                 self.assertEqual(sum(len(trip["points"]) for trip in result["trips"]), len(points))
+                self.assertGreaterEqual(result["trips"][0]["idle_seconds"], 45*60)
+                if expected == 2:
+                    first, second = result["trips"]
+                    self.assertEqual(first["dest_stay_id"], second["origin_stay_id"])
+                    self.assertEqual(first["dest_facility_id"], "customer")
 
     def test_silence_and_discontinuity_are_distinguished(self):
         start = datetime(2026, 12, 1, tzinfo=timezone.utc)
         points = [Point("v", lat, -74, start + timedelta(minutes=minute))
                   for lat, minute in [(40.0, 0), (40.02, 30), (40.02, 35), (42.0, 40)]]
-        stops, warnings = detect_stops(points, 60)
+        stops, warnings = detect_stops(points, 60, silence_seconds=180)
         self.assertEqual([warning["confidence"] for warning in warnings],
                          ["ambiguous_gps_silence", "likely_stop", "discontinuous_gps_trace"])
         self.assertTrue(any(stop.kind == "discontinuity" for stop in stops))
 
-    def test_short_moving_trip_is_kept_and_jitter_is_in_manifest(self):
+    def test_brief_depot_return_and_yard_moves_keep_the_shift_together(self):
+        t = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        pings = [(0,40,0),(10,40,0),(20,40,0),(30,40,0),(31,40.001,5),
+                 (32,40.002,0),(42,40.002,0),(52,40.002,0),(62,40.002,0),
+                 (64,40.020,40),(66,40.030,40),(68,40,5),(70,40,0),
+                 (79,40,0),(81,40.020,40),(83,40.030,40)]
+        points = [Point("v",lat,-74,t+timedelta(minutes=minutes),speed_kmh=speed)
+                  for minutes,lat,speed in pings]
+        trip, = split_vehicle(points,"v",{"vehicle_type":"5AxlesTruck"},[],
+                              geofences=[facility("depot", 40.001)])["trips"]
+        self.assertEqual(trip["origin_facility_id"], "depot")
+        self.assertIsNone(trip["dest_facility_id"])
+        self.assertGreater(trip["driving_seconds"], 0)
+
+    def test_directional_port_crawl_is_not_a_stationary_stay(self):
+        t = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        points = [Point("v", 40+.00018*i, -74, t+timedelta(minutes=3*i), speed_kmh=2)
+                  for i in range(18)]
+        stops, _ = detect_stops(points, 60)
+        self.assertFalse(any(stop.classification == "trip_end" for stop in stops))
+        self.assertFalse(any(stop.kind == "stationary" and stop.minutes >= 30 for stop in stops))
+
+    def test_plausible_gap_stays_in_trip_but_is_not_driving_time(self):
+        t = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        pings = [(0, 40), (2, 40.008), (32, 40.20), (34, 40.213)]
+        points = [Point("v", lat, -74, t+timedelta(minutes=m)) for m, lat in pings]
+        trip, = split_vehicle(points, "v", {"vehicle_type": "5AxlesTruck"}, [])["trips"]
+        self.assertEqual(trip["gps_gap_count"], 1)
+        self.assertEqual(trip["gps_gap_seconds"], 1800)
+        self.assertEqual(trip["driving_seconds"], 240)
+
+    def test_minimum_distance_applies_even_to_terminal_fragments(self):
         start = datetime(2026, 12, 1, tzinfo=timezone.utc)
         end = start + timedelta(minutes=1)
         points = [Point("v", 40, -74, start), Point("v", 40.002, -74, end)]
         config = {"vehicle_type": "5AxlesTruck"}
-        result = split_vehicle(points, "v", config, [])
-        self.assertEqual(result["trips"][0]["points"], points)
-        self.assertEqual(result["recovered_fragments"][0]["decision"], "kept_short_trip")
-        jitter = [points[0], Point("v", 40.0001, -74, end)]
-        result = split_vehicle(jitter, "v", config, [])
+        result = split_vehicle(points, "v", config, [], min_trip_km=.1)
         self.assertFalse(result["trips"])
-        self.assertEqual(result["unpriceable_fragments"][0]["status"], "unpriceable")
+        self.assertEqual(result["unpriceable_fragments"][0]["reason"], "under_minimum_movement")
+        long_enough = [points[0], Point("v", 40.010, -74, end)]
+        result = split_vehicle(long_enough, "v", config, [])
+        self.assertGreaterEqual(result["trips"][0]["distance_km"], 1)
 
     def test_offset_sorting_deduplicates_only_an_identical_observation(self):
         rows = [
@@ -100,6 +144,39 @@ class TripEngineTests(unittest.TestCase):
         self.assertEqual(stats["exact_duplicates"], 1)
         self.assertEqual(stats["out_of_order_sorted"], 1)
         self.assertEqual(stats["same_time_conflicts"], 1)
+
+    def test_naive_local_gps_timestamps_require_a_zone_and_resolve_to_utc(self):
+        rows = [
+            {"lat": 40, "lon": -74, "timestamp": "2026-01-02T10:00:00"},
+            {"lat": 40.01, "lon": -74, "timestamp": "2026-01-02T10:00:00",
+             "time_zone": "America/Chicago"},
+            {"lat": 40.02, "lon": -74, "timestamp": "2026-11-01T01:30:00",
+             "time_zone": "America/Chicago"},
+        ]
+        points, stats = clean_points(rows, "v")
+        self.assertEqual(len(points), 1)
+        self.assertEqual(points[0].timestamp.isoformat(), "2026-01-02T16:00:00+00:00")
+        self.assertEqual(stats["invalid_records"], 2)
+
+    def test_brief_stays_merge_only_inside_the_same_facility(self):
+        start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        points = [Point("v", latitude, -74, start + timedelta(minutes=minute))
+                  for latitude, minute in ((40.014, 0), (40.014, 20), (40.0145, 21),
+                                           (40.015, 22), (40.015, 40))]
+        stays = [
+            Stop("stationary", start, start + timedelta(minutes=20), 20, 2,
+                 facility_id="depot", first_index=0),
+            Stop("stationary", start + timedelta(minutes=22), start + timedelta(minutes=40), 18, 5,
+                 facility_id="depot", first_index=3),
+        ]
+        locations = [("depot", "depot")] * len(points)
+        merged, = merge_facility_stays(stays, points, locations)
+        self.assertEqual((merged.first_index, merged.split_index), (0, 5))
+        self.assertEqual(merged.classification, "trip_end")
+        self.assertAlmostEqual(merged.minutes, 40)
+
+        locations[2] = (None, None)
+        self.assertEqual(len(merge_facility_stays(stays, points, locations)), 2)
 
     def test_submicrosecond_observations_preserve_distinct_trip_input(self):
         rows = [
@@ -182,13 +259,16 @@ class TripEngineTests(unittest.TestCase):
     def test_fragments_join_neighbours_and_bridge_keeps_the_left_id(self):
         base = datetime(2026, 12, 1, tzinfo=timezone.utc)
         points = [Point("v", lat, -74, base + timedelta(minutes=minute)) for minute, lat in
-                  [(0, 40), (2, 40.001), (22, 40.001), (24, 40.008), (26, 40.015),
-                   (46, 40.015), (48, 40.022), (50, 40.029)]]
+                  [(0, 40), (2, 40.001), (12, 40.001), (22, 40.001), (32, 40.001),
+                   (34, 40.008), (36, 40.015), (46, 40.015), (56, 40.015), (66, 40.015),
+                   (68, 40.022), (70, 40.029), (72, 40.036)]]
         config = {"vehicle_type": "car"}
-        initial = split_vehicle(points, "v", config, [])
+        facilities = [facility("depot", 40.001), facility("depot", 40.015)]
+        initial = split_vehicle(points, "v", config, [], geofences=facilities)
         self.assertEqual(len(initial["trips"]), 2)
         self.assertEqual(initial["recovered_fragments"][0]["decision"], "fragment_merged_next")
-        merged = split_vehicle(points, "v", config, [], bridge_guard=lambda a, b: ("ticket_bridge_merged", 1, []))
+        merged = split_vehicle(points, "v", config, [], geofences=facilities,
+                               bridge_guard=lambda a, b: ("ticket_bridge_merged", 1, []))
         trip, = merged["trips"]
         self.assertEqual(trip["trip_id"], initial["trips"][0]["trip_id"])
         self.assertEqual(trip["points"], points)
@@ -199,7 +279,7 @@ class TripEngineTests(unittest.TestCase):
         base = datetime(2026, 12, 1, tzinfo=timezone.utc)
         points = [Point("v", lat, -74, base + timedelta(minutes=minute)) for minute, lat in
                   [(0, 40), (2, 40.007), (4, 40.014),
-                   (64, 40.015), (66, 40.022), (68, 40.029)]]
+                   (504, 40.0145), (506, 40.022), (508, 40.029)]]
         config = {"vehicle_type": "car"}
         initial = split_vehicle(points, "v", config, [])
         left, right = initial["trips"]
@@ -238,6 +318,14 @@ class TripEngineTests(unittest.TestCase):
             self.assertEqual(len(result["trips"]), 2)
             self.assertEqual(result["boundary_decisions"][0]["decision"], "no_crossing_ticket")
 
+        with TemporaryDirectory() as temp:
+            pricing = TollGuruRun(args, Path(temp), {})
+            earlier = Point("v", 39.9, -74, base - timedelta(hours=2))
+            extended_left = dict(left, points=[earlier, *left["points"]])
+            with patch("trip_engine.send_tollguru", side_effect=[routed([ticket]), routed([])]):
+                self.assertEqual(pricing.boundary(extended_left, right, confirm_full=True),
+                                 ("no_crossing_ticket", 2, []))
+
         for minutes, latitude_offset, reason in (
             (0, .05, "bridge_resume_too_far"),
             (24 * 60, 0, "bridge_gap_over_24_hours"),
@@ -252,12 +340,12 @@ class TripEngineTests(unittest.TestCase):
                 self.assertEqual(len(result["trips"]), 2)
                 self.assertEqual(result["boundary_decisions"][0]["decision"], reason)
 
-    def test_24_hour_cut_can_use_a_stop_shorter_than_fifteen_minutes(self):
+    def test_24_hour_target_does_not_use_a_brief_pause(self):
         base = datetime(2026, 12, 1, tzinfo=timezone.utc)
         times = [15 * index - (4 if index >= 85 else 0) for index in range(110)]
         points = [Point("v", 40 + (index - (index >= 85)) * .08, -74,
                         base + timedelta(minutes=minute)) for index, minute in enumerate(times)]
         result = split_vehicle(points, "v", {"vehicle_type": "5AxlesTruck"}, [])
-        self.assertEqual(len(result["trips"]), 2)
-        self.assertTrue(any(row["decision"] == "length_split" for row in result["boundary_decisions"]))
+        self.assertEqual(len(result["trips"]), 1)
+        self.assertTrue(any(row["type"] == "no_safe_stop_within_24_hours" for row in result["warnings"]))
         self.assertEqual(sum(len(trip["points"]) for trip in result["trips"]), len(points))

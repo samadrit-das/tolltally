@@ -1,6 +1,6 @@
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
-import sys
+from trip_processing.trip_adapter import engine_module
+from reconciliation.status_classifier import apply_gps_evidence
 
 def toll_event_time(event):
     arrival = event.get("arrival")
@@ -9,11 +9,11 @@ def toll_event_time(event):
 
 def price_trip(trip, run_id, api_url, api_key):
     if not api_url or not api_key: return [], {"status":"unavailable","reason":"TOLLGURU_API_URL/API_KEY not configured"}
-    backend = str(Path(__file__).resolve().parents[2] / "backend" / "processors")
-    if backend not in sys.path: sys.path.insert(0,backend)
-    import trip_engine
-    points=[trip_engine.Point(trip["vehicle_id"],p["latitude"],p["longitude"],trip_engine.utc(p["timestamp"])) for p in trip["gps_points"]]
-    response=trip_engine.send_tollguru(trip_engine.point_csv(points),trip["tollguru_type"],trip["trip_id"],api_url,api_key)
+    trip_engine = engine_module()
+    response = trip.get("_bridge_response")
+    if response is None:
+        points=[trip_engine.Point(trip["vehicle_id"],p["latitude"],p["longitude"],trip_engine.utc(p["timestamp"])) for p in trip["gps_points"]]
+        response=trip_engine.send_tollguru(trip_engine.point_csv(points),trip["tollguru_type"],trip["trip_id"],api_url,api_key)
     body=response.get("response") if isinstance(response,dict) else None
     events=[]
     route=(body or {}).get("route",{}) if isinstance(body,dict) else {}
@@ -36,12 +36,15 @@ def price_trip(trip, run_id, api_url, api_key):
                        "plaza_name":pick("name","road") or exit.get("name") or entry.get("name"),"timestamp":stamp,
                        "entry_plaza":pick("entryPlaza") or entry.get("name"),"exit_plaza":pick("exitPlaza") or exit.get("name"),
                        "vehicle_class":trip.get("tollguru_type"),"axle_count":None,
+                       "vehicle_type_source":trip.get("vehicle_type_source"),
+                       "default_vehicle_class":trip.get("vehicle_type_source")=="default",
                        "pricing_source":"TollGuru","payment_method":"tag" if pick("tagCost","tagPriCost") is not None else "provider_default",
                        "distance_based":any(event.get(k) is not None for k in ("entry","exit","start","end")),
                        "entry_read":bool(event.get("entry") or event.get("start") or event.get("entryPlaza")),
                        "exit_read":bool(event.get("exit") or event.get("end") or event.get("exitPlaza")),
                        "amount":amount,"currency":event.get("currency") or (body.get("summary") or {}).get("currency"),"raw":event,
                        "response_status":response.get("http_status") if isinstance(response,dict) else None})
+        apply_gps_evidence(events[-1], trip.get("gps_points", ()))
     status="completed" if response.get("ok") and isinstance(route,dict) and (isinstance(route.get("tolls"),list) or route.get("hasTolls") is False) else "incomplete"
     return events,{"status":status,"raw_response":body,"trip_total":route.get("costs") if isinstance(route,dict) else None,"event_count":len(events),"reason":None if status=="completed" else "Provider did not return an explicit toll event list"}
 
