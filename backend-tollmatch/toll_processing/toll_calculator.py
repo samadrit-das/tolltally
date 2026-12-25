@@ -46,7 +46,7 @@ def price_trip(trip, run_id, api_url, api_key):
                        "response_status":response.get("http_status") if isinstance(response,dict) else None})
         apply_gps_evidence(events[-1], trip.get("gps_points", ()))
     status="completed" if response.get("ok") and isinstance(route,dict) and (isinstance(route.get("tolls"),list) or route.get("hasTolls") is False) else "incomplete"
-    return events,{"status":status,"raw_response":body,"trip_total":route.get("costs") if isinstance(route,dict) else None,"event_count":len(events),"reason":None if status=="completed" else "Provider did not return an explicit toll event list"}
+    return events,{"status":status,"http_status":response.get("http_status"),"raw_response":body,"trip_total":route.get("costs") if isinstance(route,dict) else None,"event_count":len(events),"reason":None if status=="completed" else "Provider did not return an explicit toll event list"}
 
 def detect_toll_events(trip_gps_points, toll_zones):
     """Configuration-backed point-radius crossing detector; geometry is never synthesized."""

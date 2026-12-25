@@ -1,5 +1,6 @@
 from collections import Counter
 import csv
+import json
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -16,6 +17,9 @@ RECONCILIATION_COLUMNS = [
     "match_time_difference_seconds", "gps_confirmed", "gps_distance_meters", "expected_rate",
     "plaza_evidence", "default_vehicle_class", "vehicle_type_source", "duplicate_candidate_event_id",
     "duplicate_of_transaction_id", "match_reason_code", "match_reason",
+    "subtype", "reason_code", "confidence", "disputable", "billing_method_assumed",
+    "class_used", "class_source", "inferred_class", "class_vote_scope",
+    "trip_class_votes", "unit_class_votes", "plaza_map_id", "plaza_map_unverified",
 ]
 
 def generate_csv(path, reconciliation):
@@ -26,6 +30,9 @@ def generate_csv(path, reconciliation):
         writer.writeheader()
         for row in reconciliation:
             cells = {key: row.get(key) for key in RECONCILIATION_COLUMNS}
+            for key in ("trip_class_votes", "unit_class_votes"):
+                if cells[key] is not None:
+                    cells[key] = json.dumps(cells[key], sort_keys=True)
             for key in ("toll_timestamp", "posting_date"):
                 value = cells[key]
                 if isinstance(value, datetime):
@@ -37,6 +44,8 @@ def generate_csv(path, reconciliation):
 
 
 def excel_value(value):
+    if isinstance(value, dict):
+        return json.dumps(value, sort_keys=True, default=str)
     if isinstance(value, Decimal128):
         return value.to_decimal()
     if isinstance(value, datetime) and value.utcoffset() is not None:
@@ -55,14 +64,14 @@ def generate(path, reconciliation, unbilled, quality, trips, run):
     for r in reconciliation: ws.append([excel_value(r.get(c)) for c in cols])
     summary=wb.create_sheet("Summary"); counts=Counter(r["status"] for r in reconciliation)
     billed=total_amount(reconciliation,"billed_amount")
-    matchedcalc=total_amount((r for r in reconciliation if r["status"] in ("Matched","Unmatched","Max Toll")),"calculated_amount")
+    matchedcalc=total_amount(reconciliation,"calculated_amount")
     mismatch_amount=total_amount((r for r in reconciliation if r["status"] in MISMATCH_STATUSES),"delta")
     summary.append(["Metric","Value"])
     metrics={"Total invoice lines":len(reconciliation),"Total billed amount":billed,"Total calculated amount for matched comparisons":matchedcalc,
              "Matched count":counts["Matched"],"Matched percentage":(counts["Matched"]/len(reconciliation) if reconciliation else 0),
              "Needs review count":counts["Review"],"Refund count":counts["Refund"],
              "Mismatch count":sum(counts[status] for status in MISMATCH_STATUSES),"Mismatch amount":mismatch_amount}
-    for status in ("Duplicate", "Misread", "Max Toll", "Unmatched", "Unassigned"):
+    for status in sorted(MISMATCH_STATUSES):
         metrics[f"{status} count"] = counts[status]
         metrics[f"{status} amount"] = total_amount((r for r in reconciliation if r["status"] == status), "billed_amount")
     metrics.update({"No GPS count":counts["No GPS"], "Unbilled toll event count":len(unbilled),

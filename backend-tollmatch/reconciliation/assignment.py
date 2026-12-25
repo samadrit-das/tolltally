@@ -57,17 +57,19 @@ def unambiguous_assignments(candidates):
         for event in edges:
             by_event[event].add(row)
     links, ambiguous = {}, set()
-    unseen = set(candidates)
-    while unseen:
+    seen = set()
+    for first in candidates:
+        if first in seen:
+            continue
         component = set()
-        pending = [min(unseen)]
+        pending = [first]
         visited_events = set()
         while pending:
             row = pending.pop()
             if row in component:
                 continue
             component.add(row)
-            unseen.discard(row)
+            seen.add(row)
             for event in candidates[row].keys() - visited_events:
                 visited_events.add(event)
                 pending.extend(by_event[event] - component)

@@ -8,7 +8,9 @@
       "verified": true,
       "latitude": 29.814557,
       "longitude": -97.761253,
-      "source": "TxDOT Austin Area Toll Roads Map, SH 130 Segments 5 and 6. Saved GPS brackets all 25 passages for this TollGuru ID in the northbound direction."
+      "observed_bearing": 48.8,
+      "observed_bearing_tolerance": 15,
+      "source": "TxDOT Austin Area Toll Roads Map, SH 130 Segments 5 and 6. Saved GPS brackets 25 passages at 48.7–48.9 degrees on the locally northeast approach to the signed northbound plaza."
     },
     {
       "agency": "HCTRA",
@@ -18,7 +20,9 @@
       "verified": true,
       "latitude": 29.815414,
       "longitude": -97.76201,
-      "source": "TxDOT Austin Area Toll Roads Map, SH 130 Segments 5 and 6. Saved GPS brackets all 41 passages for this TollGuru ID in the southbound direction."
+      "observed_bearing": 228.9,
+      "observed_bearing_tolerance": 15,
+      "source": "TxDOT Austin Area Toll Roads Map, SH 130 Segments 5 and 6. The opposing GPS passages head southwest at 228.7–229.1 degrees on the signed southbound approach."
     },
     {
       "agency": "HCTRA",

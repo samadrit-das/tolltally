@@ -25,7 +25,11 @@ const views: { value: View; label: string }[] = [
   { value: 'unbilled', label: 'Unbilled tolls' },
 ];
 
-const mismatchStatuses = ['Duplicate', 'Misread', 'Max Toll', 'Unmatched', 'Unassigned'];
+const mismatchTypes = new Set([
+  'duplicate', 'misread', 'max-toll', 'unmatched', 'unassigned', 'non-optimal-tag',
+  'plate-overcharge', 'overpaid', 'violation', 'off-policy', 'express-overcharge',
+  'misclassification', 'potential-misuse',
+]);
 const reconciliationRefresh = { refreshInterval: 15_000 };
 export const linkStyle = 'font-medium text-link underline-offset-4 hover:underline';
 export const money = (value: Amount | undefined, currency: string | null = 'USD') =>
@@ -150,22 +154,20 @@ function RunSection({ id, view, scope }: { id: string; view: View; scope: DateSc
 
 function InvoiceView({ id, scope, mismatches }: { id: string; scope: DateScope; mismatches: boolean }) {
   const [page, setPage] = useState(1);
-  const [status, setStatus] = useState('');
   const [matchType, setMatchType] = useState('');
   const [sort, setSort] = useState<Sort>('date');
   const [direction, setDirection] = useState<'asc' | 'desc'>('desc');
-  const result = useSWR<Page<Invoice>>(pathWithQuery(fleetPath(id, mismatches ? 'mismatches' : 'reconciliation'), { ...scope, page, status, match_types: matchType, sort, direction }), request, reconciliationRefresh);
+  const options = mismatches ? matchTypes.filter(({ key }) => mismatchTypes.has(key)) : matchTypes;
+  const result = useSWR<Page<Invoice>>(pathWithQuery(fleetPath(id, mismatches ? 'mismatches' : 'reconciliation'), { ...scope, page, match_types: matchType, sort, direction }), request, reconciliationRefresh);
   return (
     <SectionCard title={mismatches ? 'Invoice mismatches' : 'All invoice comparisons'} action={
-      <label className="flex items-center gap-2 text-sm">{mismatches ? 'Status' : 'Match type'}
-        <select className="rounded-md border bg-background px-2 py-1.5" value={mismatches ? status : matchType} onChange={(event) => {
-          if (mismatches) setStatus(event.target.value);
-          else setMatchType(event.target.value);
+      <label className="flex items-center gap-2 text-sm">Match type
+        <select className="rounded-md border bg-background px-2 py-1.5" value={matchType} onChange={(event) => {
+          setMatchType(event.target.value);
           setPage(1);
         }}>
           <option value="">All</option>
-          {mismatches ? mismatchStatuses.map((item) => <option key={item}>{item}</option>) :
-            matchTypes.map(({ key, label }) => <option key={key} value={key}>{label}</option>)}
+          {options.map(({ key, label }) => <option key={key} value={key}>{label}</option>)}
         </select>
       </label>
     }>

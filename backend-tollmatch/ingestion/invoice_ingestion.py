@@ -1,4 +1,5 @@
 import csv, hashlib, json
+import re
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -6,13 +7,18 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 from ingestion.identifiers import identifier
 
+def with_invoice_date(clock, toll_date):
+    if isinstance(clock, str) and re.match(r"^\s*\d{1,2}:\d{2}", clock):
+        return f"{toll_date} {clock.strip()}" if toll_date else None
+    return clock
+
 def load_invoice_timezones(path):
     rules = json.loads(Path(path).read_text(encoding="utf-8"))
     return {
         "default": ZoneInfo(rules["default"]) if rules.get("default") else None,
-        "agencies": {agency.casefold(): ZoneInfo(zone) for agency, zone in rules.get("agencies", {}).items()},
+        "agencies": {agency.strip().casefold(): ZoneInfo(zone) for agency, zone in rules.get("agencies", {}).items()},
         "plazas": {
-            agency.casefold(): {plaza.casefold(): ZoneInfo(zone) for plaza, zone in plazas.items()}
+            agency.strip().casefold(): {plaza.strip().casefold(): ZoneInfo(zone) for plaza, zone in plazas.items()}
             for agency, plazas in rules.get("plazas", {}).items()
         },
         "reinterpret_utc": rules.get("reinterpret_utc") is True,
@@ -21,7 +27,9 @@ def load_invoice_timezones(path):
 def invoice_timestamp(value, agency, plaza, rules, *, require_timezone=False):
     if not value:
         return None
-    if require_timezone and isinstance(value, str) and len(value.strip()) <= 10:
+    if require_timezone and isinstance(value, str) and (
+        len(value.strip()) <= 10 or re.match(r"^\s*\d{1,2}:\d{2}", value)
+    ):
         raise ValueError("Invoice transaction time requires a date and clock time")
     stamp = pd.Timestamp(value)
     if pd.isna(stamp):
@@ -49,9 +57,9 @@ def load_invoice_records(rows,quality,headers=None,index_offset=0,timezones=None
     norm_headers={str(h).strip().lower().replace(" ","_").replace("-","_"):h for h in headers}
     compact={key.replace("_",""):source for key,source in norm_headers.items()}
     def val(row,*names):
-        h=next((norm_headers[n] for n in names if n in norm_headers),None)
-        if h is None: h=next((compact[n.replace("_","")] for n in names if n.replace("_","") in compact),None)
-        return row.get(h) if h else None
+        fields = [norm_headers.get(name) for name in names] + [compact.get(name.replace("_", "")) for name in names]
+        return next((row[field] for field in fields
+                     if field is not None and field in row and row[field] not in (None, "")), None)
     result = []
     for local_i, raw in enumerate(rows):
         i = index_offset + local_i
@@ -72,17 +80,16 @@ def load_invoice_records(rows,quality,headers=None,index_offset=0,timezones=None
         source_time = val(raw, "source_toll_timestamp")
         original_clock = (source_fields.get("toll_datetime") or source_fields.get("toll_timestamp")
                           or source_fields.get("transaction_time"))
-        if source_fields.get("toll_date") is None:
-            original_clock = original_clock or source_fields.get("exit_time") or source_fields.get("entry_time")
+        if not original_clock:
+            original_clock = with_invoice_date(source_fields.get("exit_time") or source_fields.get("entry_time"),
+                                               source_fields.get("toll_date") or source_fields.get("transaction_date"))
         source_time = source_time or (original_clock if original is not raw else None)
         if timezones and source_time:
             tollraw = source_time
         if not tollraw:
             toll_date=val(raw,"toll_date","transaction_date")
             clock=val(raw,"exit_time") or val(raw,"entry_time")
-            if toll_date and clock and str(clock).strip()[0:10].count("-") != 2:
-                tollraw=f"{str(toll_date).strip()} {str(clock).strip()}"
-            else: tollraw=clock
+            tollraw = with_invoice_date(clock, toll_date)
         postraw = val(raw, "post_date", "posting_date")
         toll_error = None
         try:
@@ -98,10 +105,11 @@ def load_invoice_records(rows,quality,headers=None,index_offset=0,timezones=None
         entry_clock = source_fields.get("entry_time")
         if entry_clock and source_fields.get("exit_time"):
             source_date = source_fields.get("toll_date") or source_fields.get("transaction_date")
-            if source_date and len(str(entry_clock).split("-", 2)) < 3:
-                entry_clock = f"{source_date} {entry_clock}"
+            entry_clock = with_invoice_date(entry_clock, source_date)
             try:
                 entry_stamp = invoice_timestamp(entry_clock, agency, entry_plaza, timezones, require_timezone=True)
+                if entry_stamp is None:
+                    raise ValueError("Invoice entry time requires a date and clock time")
             except Exception as exc:
                 invalid_entry_time = True
                 quality.add("invalid_invoice_entry_time", f"invoice-{i+1}", unit, str(exc), "retained_unmatched")
@@ -109,9 +117,11 @@ def load_invoice_records(rows,quality,headers=None,index_offset=0,timezones=None
         try:
             amount_text = str(amountraw).replace("$", "").replace(",", "").strip() if amountraw is not None else ""
             amount = Decimal(amount_text) if amount_text else None
+            if amount is not None and not amount.is_finite():
+                amount = None
         except InvalidOperation: amount = None
         rid = hashlib.sha256(f"{i}|{json.dumps(raw, sort_keys=True,default=str)}".encode()).hexdigest()
-        row = {"record_id": rid, "source_index": i, "transaction_id": identifier(tx) or f"row-{i+1}",
+        row = {"record_id": rid, "source_index": i, "transaction_id": identifier(tx),
                "source_mongo_id":str(source_mongo_id) if source_mongo_id is not None else None,
                "unit": unit, "tag_no": tag,
                "agency": agency, "toll_timestamp": toll, "posting_date": posting,
@@ -120,10 +130,12 @@ def load_invoice_records(rows,quality,headers=None,index_offset=0,timezones=None
                "toll_entry_timestamp": entry_stamp,
                "invalid_entry_time": invalid_entry_time,
                "toll_class": val(raw, "toll_class", "tollclass", "class"), "raw": original}
-        row["entry_location_name"] = source_fields.get("toll_loc_name_start")
-        row["exit_location_name"] = source_fields.get("toll_loc_name_end")
-        row["entry_direction"] = identifier(val(raw, "entry_direction", "direction", "travel_direction"))
-        row["exit_direction"] = identifier(val(raw, "exit_direction", "direction", "travel_direction"))
+        row["entry_location_name"] = identifier(source_fields.get("toll_loc_name_start"))
+        row["exit_location_name"] = identifier(source_fields.get("toll_loc_name_end"))
+        for side in ("entry", "exit"):
+            fields = (f"{side}_direction", "direction", "travel_direction")
+            row[f"{side}_direction"] = identifier(val(raw, *fields) or next(
+                (source_fields[field] for field in fields if source_fields.get(field)), None))
         method = (val(raw, "invoice_payment_method", "payment_method", "charge_type", "read_type", "detection_method", "transactiondesc")
                   or next((source_fields[key] for key in ("invoice_payment_method", "payment_method", "charge_type",
                                                          "read_type", "detection_method", "transactiondesc")
@@ -133,6 +145,7 @@ def load_invoice_records(rows,quality,headers=None,index_offset=0,timezones=None
             "tag" if method in {"tag", "transponder", "tag read", "transponder read", "electronic tag", "tolltag", "ez tag", "ez pass"}
             else "plate" if method in {"plate", "license plate", "plate read", "pay by plate", "toll by plate", "video", "zipcash"}
             else None)
+        row["billing_method_assumed"] = row["invoice_payment_method"] is None
         if not toll: quality.add("missing_toll_timestamp", rid, row["unit"], toll_error or "No usable toll transaction time", "retained_unmatched")
         if amount is None: quality.add("invalid_invoice_amount", rid, row["unit"], f"Invalid amount: {amountraw!r}", "retained_unmatched")
         result.append(row)

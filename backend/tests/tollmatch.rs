@@ -2,12 +2,20 @@ use chrono::Duration;
 use mongodb::bson::{doc, Document};
 use serde_json::Value;
 
-const MISMATCHES: [&str; 5] = [
+const MISMATCHES: [&str; 13] = [
     "Duplicate",
     "Misread",
     "Max Toll",
     "Unmatched",
     "Unassigned",
+    "Non Optimal Tag",
+    "Plate Overcharge",
+    "Toll Overpaid",
+    "Violation",
+    "Off-policy Toll",
+    "Express Lane Overcharge",
+    "Misclassification",
+    "Potential Misuse",
 ];
 
 fn cents(value: &str) -> i64 {
@@ -130,6 +138,13 @@ async fn live_dashboard_matches_filtered_reconciliation_csv() {
         let grouped_query = format!("{filter}&match_types={kind}&limit=200");
         let invoice_page = get_json("reconciliation", &grouped_query).await;
         assert_eq!(invoice_page["total"], category["count"], "{kind}");
+        let filtered_export = get("reconciliation.csv", &grouped_query)
+            .send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+        let mut filtered_csv = csv::Reader::from_reader(filtered_export.as_bytes());
+        let match_type = filtered_csv.headers().unwrap().iter().position(|column| column == "match_type").unwrap();
+        let filtered_rows: Vec<_> = filtered_csv.records().map(Result::unwrap).collect();
+        assert_eq!(filtered_rows.len(), category["count"].as_u64().unwrap() as usize);
+        assert!(filtered_rows.iter().all(|row| &row[match_type] == kind));
         let groups = get_json("match-types", &grouped_query).await;
         assert!(groups["items"].as_array().unwrap().iter().all(|row| row["type"] == kind));
         if groups["total"].as_u64().unwrap() <= 200 {

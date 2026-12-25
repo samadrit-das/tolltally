@@ -122,7 +122,7 @@ class PipelineTests(unittest.TestCase):
             wrong_entry = {**reconciled[0], "unit": "u1", "amount": Decimal("12.50"),
                            "toll_entry_timestamp": base-timedelta(hours=1)}
             rejected, _ = reconcile([wrong_entry], events, [merged], [], "run")
-            self.assertEqual(rejected[0]["status"], "Review")
+            self.assertEqual((rejected[0]["status"], rejected[0]["subtype"]), ("Unmatched", "unverified"))
 
     def test_fleets_invoice_fields_and_reconciliation_csv(self):
         raw = {"Txn ID": "1234", "Tag/Plate ID": "00127", "Unit": "1027",
@@ -218,16 +218,16 @@ class PipelineTests(unittest.TestCase):
     def test_invoice_toll_date_and_duplicate_delta(self):
         t=datetime(2026,1,2,tzinfo=timezone.utc)
         event={"event_id":"e","unit_id":"u","timestamp":t.isoformat(),"plaza_name":"Gate","raw":{"tagCost":"2.50","licensePlateCost":"2.50"},"trip_id":"trip","gps_confirmed":True}
-        base={"unit":"u","toll_timestamp":t,"amount":Decimal("2.50"),"entry_plaza":"Gate","exit_plaza":None}
+        base={"unit":"u","toll_timestamp":t,"amount":Decimal("2.50"),"entry_plaza":"Gate","exit_plaza":None,"tag_no":"007"}
         invs=[dict(base,record_id="1",source_index=0,transaction_id="a",invoice_payment_method="tag"),
               dict(base,record_id="2",source_index=1,transaction_id="b",invoice_payment_method="plate")]
         trip={"trip_id":"trip","vehicle_id":"u","start":t-timedelta(minutes=5),"end":t+timedelta(minutes=5),
-              "vehicle_type_source":"unit_configuration"}
+              "tollguru_type":"5AxlesTruck","vehicle_type_source":"default"}
         rows,unbilled=reconcile(invs,[event],[trip],[],"r")
         self.assertEqual([r["status"] for r in rows],["Matched","Duplicate"])
         self.assertEqual(rows[1]["delta"],Decimal("2.50")); self.assertEqual(unbilled,[])
 
-    def test_invoice_plaza_and_tag_only_classification(self):
+    def test_plate_match_requires_a_linked_passage(self):
         t = datetime(2025, 10, 8, 11, 34, 59, tzinfo=timezone.utc)
         raw = {"unit": "unit", "transaction_id": "id", "amount": "2.28", "tag_no": "tag",
                "agency": "NTTA", "entry_plaza": "SHGRD", "toll_loc_name_start": "Shady Grove Road (SHGRD)",
@@ -235,18 +235,21 @@ class PipelineTests(unittest.TestCase):
         event = {"event_id": "e", "trip_id": "trip", "unit_id": "unit", "timestamp": t,
                  "plaza_name": "Shady Grove Road (SHGRD)", "raw": {"tollAgencyAbbr": ["NTTA"], "tagCost": "1.14", "licensePlateCost": "2.28"}}
         trip = {"trip_id": "trip", "vehicle_id": "unit", "start": t-timedelta(minutes=5),
-                "end": t+timedelta(minutes=5), "vehicle_type_source": "unit_configuration"}
+                "end": t+timedelta(minutes=5), "tollguru_type": "5AxlesTruck",
+                "gps_points": [{"timestamp": t, "latitude": 32.8, "longitude": -97.0}]}
         for fields, kind, expected in [
-            ({}, "unmatched", Decimal("1.14")),
-            ({"payment_method": "pay by plate"}, "unmatched", Decimal("1.14")),
-            ({"payment_method": "tag"}, "unmatched", Decimal("1.14")),
-            ({"payment_method": "pay by plate", "agency": "OTHER"}, "review", None),
-            ({"payment_method": "pay by plate", "toll_loc_name_start": "Unrelated Gate"}, "review", None),
+            ({}, "plate-overcharge", Decimal("1.14")),
+            ({"payment_method": "pay by plate"}, "plate-overcharge", Decimal("1.14")),
+            ({"payment_method": "tag"}, "plate-overcharge", Decimal("1.14")),
+            ({"payment_method": "pay by plate", "agency": "OTHER"}, "unmatched", None),
+            ({"payment_method": "pay by plate", "toll_loc_name_start": "Unrelated Gate"}, "unmatched", None),
         ]:
             with self.subTest(fields=fields):
                 invoices, _ = load_invoice_records([{**raw, **fields}], QualityLog("r"))
                 rows, _ = reconcile(invoices, [event], [trip], [], "r")
                 self.assertEqual((rows[0]["match_type"], rows[0]["calculated_amount"]), (kind, expected))
+                self.assertEqual(rows[0]["billing_method_assumed"], not fields)
+                self.assertFalse(rows[0]["disputable"])
 
     def test_normalized_october_row_uses_original_invoice_clock(self):
         profile = Path(__file__).resolve().parents[1] / "ingestion" / "october_invoice_timezones.json"
@@ -256,6 +259,67 @@ class PipelineTests(unittest.TestCase):
         invoices, _ = load_invoice_records([row], QualityLog("r"), timezones=load_invoice_timezones(profile))
         self.assertEqual(invoices[0]["toll_timestamp"], row["toll_timestamp"])
         self.assertEqual(invoices[0]["entry_location_name"], "Shady Grove")
+
+    def test_equal_rate_alone_cannot_establish_a_plaza_mapping(self):
+        utc = datetime(2026, 1, 2, 1, 4, tzinfo=timezone.utc)
+        invoices, _ = load_invoice_records([{
+            "transaction_id": "x", "unit": "u", "agency": "NTTA", "amount": "2.50",
+            "toll_datetime": "", "toll_timestamp": "2026-01-01T19:04:00-06:00",
+            "entry_plaza": "X42",
+        }], QualityLog("r"))
+        trip = {"trip_id": "t", "vehicle_id": "u", "start": utc-timedelta(minutes=10),
+                "end": utc+timedelta(minutes=10), "tollguru_type": "5AxlesTruck",
+                "gps_points": [{"timestamp": utc, "latitude": 32.8, "longitude": -97.0}]}
+        event = {"event_id": "e", "trip_id": "t", "unit_id": "u", "timestamp": utc,
+                 "plaza_name": "Other Provider Name", "agency": "NTTA", "gps_confirmed": True,
+                 "raw": {"id": "p", "tagCost": "2.50"}}
+        artifacts = {}
+        rows, _ = reconcile(invoices, [event], [trip], [], "r", artifacts=artifacts)
+        self.assertEqual(rows[0]["toll_timestamp"], utc)
+        self.assertEqual((rows[0]["match_type"], rows[0]["subtype"]), ("unmatched", "unverified"))
+        self.assertTrue(rows[0]["plaza_map_unverified"])
+        self.assertEqual(artifacts["plaza_maps"][0]["agreeing_rows"], 1)
+        self.assertFalse(rows[0]["gps_confirmed"])
+
+        for options in ([dict(event, agency="OTHER")],
+                        [dict(event, timestamp=utc+timedelta(minutes=7))],
+                        [event, dict(event, event_id="e2", timestamp=utc+timedelta(seconds=5))]):
+            with self.subTest(options=options):
+                rows, _ = reconcile(invoices, options, [trip], [], "r")
+                self.assertEqual(rows[0]["match_type"], "unmatched")
+
+    def test_gps_rate_requires_observation_at_invoice_time_and_plate_can_be_assumed(self):
+        utc = datetime(2026, 1, 2, 1, 4, tzinfo=timezone.utc)
+        trip = {"trip_id": "t", "vehicle_id": "u", "start": utc-timedelta(minutes=10),
+                "end": utc+timedelta(minutes=10), "tollguru_type": "5AxlesTruck"}
+        event = {"event_id": "e", "trip_id": "t", "unit_id": "u", "timestamp": utc-timedelta(minutes=4),
+                 "plaza_name": "Gate", "agency": "NTTA", "gps_confirmed": True,
+                 "gps_observed_at": utc-timedelta(minutes=7), "raw": {"tagCost": "2.50", "licensePlateCost": "5.00"}}
+        invoice = {"record_id": "x", "source_index": 0, "transaction_id": "x", "unit": "u",
+                   "toll_timestamp": utc, "entry_plaza": "Gate", "agency": "NTTA", "amount": Decimal("2.50")}
+        rows, _ = reconcile([invoice], [event], [trip], [], "r")
+        self.assertEqual(rows[0]["match_type"], "rate")
+        rows, _ = reconcile([invoice], [dict(event, gps_observed_at=utc)], [trip], [], "r")
+        self.assertEqual(rows[0]["match_type"], "gps-rate")
+        plate = dict(invoice, amount=Decimal("5.00"), invoice_payment_method="plate")
+        rows, _ = reconcile([plate], [event], [trip], [], "r")
+        self.assertEqual((rows[0]["match_type"], rows[0]["delta"]), ("plate-overcharge", Decimal("2.50")))
+        rows, _ = reconcile([dict(plate, invoice_payment_method=None)], [event], [trip], [], "r")
+        self.assertEqual(rows[0]["match_type"], "plate-overcharge")
+        self.assertTrue(rows[0]["billing_method_assumed"])
+        self.assertFalse(rows[0]["disputable"])
+
+    def test_verified_transaction_finding_supplies_specialized_status_and_expected_rate(self):
+        utc = datetime(2026, 1, 2, 1, 4, tzinfo=timezone.utc)
+        invoice = {"record_id": "x", "source_index": 0, "transaction_id": "x", "unit": "u",
+                   "toll_timestamp": utc, "entry_plaza": "Gate", "agency": "NTTA", "amount": Decimal("7.50")}
+        evidence = {("NTTA", "x"): {"verified": True, "source": "Reviewed agency ticket",
+                                   "finding": "max-toll", "expected_rate": "2.50"}}
+        trip = {"trip_id": "t", "vehicle_id": "u", "start": utc, "end": utc, "tollguru_type": "5AxlesTruck"}
+        event = {"event_id": "e", "trip_id": "t", "unit_id": "u", "timestamp": utc, "plaza_name": "Gate"}
+        rows, _ = reconcile([invoice], [event], [trip], [], "r", evidence=({}, evidence, []))
+        self.assertEqual((rows[0]["status"], rows[0]["match_type"], rows[0]["delta"]),
+                         ("Max Toll", "max-toll", Decimal("5.00")))
 
     def test_invoice_ids_preserve_text_and_local_clock_requires_unambiguous_timezone(self):
         profile = Path(__file__).resolve().parents[1] / "ingestion" / "october_invoice_timezones.json"
@@ -273,17 +337,20 @@ class PipelineTests(unittest.TestCase):
         invoices, _ = load_invoice_records([naive], QualityLog("r"), timezones=timezone_rules)
         self.assertEqual(invoices[0]["toll_timestamp"], datetime(2025, 10, 8, 11, 34, 59, tzinfo=timezone.utc))
 
-    def test_misread_needs_raw_points_on_both_sides_of_the_billed_time(self):
+    def test_verified_plaza_misread_requires_all_nearby_points_to_be_over_two_km_away(self):
         t = datetime(2025, 10, 10, 3, 15, 27, tzinfo=timezone.utc)
         inv = {"record_id": "one", "source_index": 0, "transaction_id": "one", "unit": "1027",
                "toll_timestamp": t, "entry_plaza": "13C-BLUNB", "agency": "HCTRA", "amount": Decimal("27.81")}
         first = {"timestamp": t-timedelta(seconds=30), "latitude": 30.0, "longitude": -97.76}
         last = dict(first, timestamp=t+timedelta(seconds=30))
         rows, _ = reconcile([inv], [], [], [], "r", gps_points={"1027": [first]})
-        self.assertEqual(rows[0]["match_reason_code"], "gps_outside_trip")
+        self.assertEqual(rows[0]["match_reason_code"], "gps_away_from_plaza")
         rows, _ = reconcile([inv], [], [], [], "r", gps_points={"1027": [first, last]})
         self.assertEqual(rows[0]["match_reason_code"], "gps_away_from_plaza")
         self.assertGreater(rows[0]["gps_distance_meters"], 10000)
+        near = dict(last, latitude=29.814557, longitude=-97.761253)
+        rows, _ = reconcile([inv], [], [], [], "r", gps_points={"1027": [first, near]})
+        self.assertEqual((rows[0]["match_type"], rows[0]["subtype"]), ("unmatched", "unverified"))
 
     def test_gap_transaction_is_no_gps_not_misread(self):
         t=datetime(2026,1,2,tzinfo=timezone.utc)
@@ -301,7 +368,8 @@ class PipelineTests(unittest.TestCase):
         trip = {"trip_id": "trip", "vehicle_id": "1027", "start": t-timedelta(hours=1), "end": t+timedelta(hours=1)}
         event = {"event_id": "bluebonnet", "unit_id": "1027", "trip_id": "trip", "timestamp": t,
                  "plaza_name": "Bluebonnet Plaza", "raw": {"id": 112300800, "tollAgencyAbbr": ["TXTAG"]}}
-        rows, _ = reconcile([base], [event], [trip], [], "run")
+        bluebonnet_gps = {"1027": [{"timestamp": t, "latitude": 29.814557, "longitude": -97.761253}]}
+        rows, _ = reconcile([base], [event], [trip], [], "run", gps_points=bluebonnet_gps)
         self.assertEqual(rows[0]["match_reason_code"], "plaza_direction_conflict")
         self.assertIsNone(rows[0]["matched_toll_event_id"])
 
@@ -311,15 +379,18 @@ class PipelineTests(unittest.TestCase):
         gps = {"2894": [{"timestamp": t, "latitude": 32.0, "longitude": -96.0}]}
         rows, _ = reconcile([edge], [], [], [], "run", gps_points=gps,
                             evidence=({}, {}, []))
-        self.assertEqual(rows[0]["status"], "Review")
-        self.assertEqual(rows[0]["match_reason_code"], "gps_outside_trip")
+        self.assertEqual(rows[0]["status"], "Unmatched")
+        self.assertEqual(rows[0]["match_reason_code"], "plaza_direction_conflict")
 
         gap = {"unit_id": "S20046", "previous_timestamp": t-timedelta(minutes=20),
                "next_timestamp": t+timedelta(minutes=20)}
         gap_invoice = dict(base, transaction_id="304321201922010", unit="S20046", entry_plaza="Unknown",
                            entry_location_name=None)
         rows, _ = reconcile([gap_invoice], [], [dict(trip, vehicle_id="S20046")], [gap], "run")
-        self.assertEqual(rows[0]["match_reason_code"], "gps_gap")
+        self.assertEqual(rows[0]["match_reason_code"], "no_gps_at_time")
+        gps = {"S20046": [{"timestamp": t+timedelta(minutes=14), "latitude": 32.0, "longitude": -96.0}]}
+        rows, _ = reconcile([gap_invoice], [], [dict(trip, vehicle_id="S20046")], [gap], "run", gps_points=gps)
+        self.assertEqual((rows[0]["match_type"], rows[0]["subtype"]), ("unmatched", "unverified"))
 
     def test_assignment_prefers_full_coverage_and_holds_equal_alternatives(self):
         from reconciliation.assignment import unambiguous_assignments
@@ -330,7 +401,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(unambiguous_assignments(tied), ({}, {0, 1}))
         self.assertEqual(unambiguous_assignments({1: {"e": 0}, 0: {"e": 0}}), ({}, {0, 1}))
 
-    def test_shady_grove_8425_tag_rate_does_not_wait_for_billing_method(self):
+    def test_shady_grove_8425_uses_saved_rate_for_any_vehicle_class_source(self):
         t = datetime(2025, 10, 8, 11, 34, 59, tzinfo=timezone.utc)
         inv = {"record_id": "row", "source_index": 1, "transaction_id": "240263563640555",
                "unit": "8425", "agency": "NTTA", "amount": Decimal("2.28"), "toll_timestamp": t,
@@ -339,21 +410,20 @@ class PipelineTests(unittest.TestCase):
                  "plaza_name": "Shady Grove Road (SHGRD)", "gps_confirmed": True, "gps_distance_meters": 53,
                  "raw": {"tagCost": "2.28", "licensePlateCost": "4.56"}}
         trip = {"trip_id": "trip", "vehicle_id": "8425", "start": t-timedelta(hours=1),
-                "end": t+timedelta(hours=1), "vehicle_type_source": "default"}
-        rows, _ = reconcile([inv], [event], [trip], [], "run")
-        self.assertEqual(rows[0]["match_reason_code"], "default_class")
-        self.assertTrue(rows[0]["default_vehicle_class"])
-        self.assertEqual(rows[0]["gps_distance_meters"], 53)
+                "end": t+timedelta(hours=1), "vehicle_type_source": "default", "tollguru_type": "5AxlesTruck"}
         billing = {("NTTA", inv["transaction_id"]): {"billing_method": "plate"}}
         tag = {"unit": "8425", "tag_no": "verified-tag", "agencies": ["NTTA"], "valid_from": "2025-10-01T00:00:00Z"}
-        configured_trip = dict(trip, vehicle_type_source="unit_configuration")
-        rows, _ = reconcile([inv], [event], [configured_trip], [], "run")
-        self.assertEqual((rows[0]["status"], rows[0]["expected_rate"]), ("Matched", Decimal("2.28")))
-        rows, _ = reconcile([dict(inv, amount=Decimal("4.56"))], [event],
-                            [configured_trip], [], "run",
-                            evidence=({}, billing, [tag]))
-        self.assertEqual((rows[0]["status"], rows[0]["match_reason_code"]), ("Unmatched", "rate_differs"))
-        self.assertEqual(rows[0]["expected_rate"], Decimal("2.28"))
+        for source in ("default", "invoice_class", None, "unit_configuration"):
+            with self.subTest(source=source):
+                priced_trip = dict(trip, vehicle_type_source=source)
+                rows, _ = reconcile([inv], [event], [priced_trip], [], "run")
+                self.assertEqual((rows[0]["match_type"], rows[0]["expected_rate"]), ("gps-rate", Decimal("2.28")))
+                self.assertEqual(rows[0]["class_source"], "default")
+                self.assertEqual(rows[0]["gps_distance_meters"], 53)
+                rows, _ = reconcile([dict(inv, amount=Decimal("4.56"))], [event],
+                                    [priced_trip], [], "run", evidence=({}, billing, [tag]))
+                self.assertEqual((rows[0]["match_type"], rows[0]["match_reason_code"]), ("plate-overcharge", "plate_rate_agrees"))
+                self.assertEqual(rows[0]["expected_rate"], Decimal("2.28"))
 
     def test_delta_rules(self):
         self.assertEqual(delta("Matched",Decimal("4"),Decimal("3")),Decimal("1"))
@@ -379,7 +449,7 @@ class PipelineTests(unittest.TestCase):
         vehicle_source=[{"vehicle_id":"u1","vehicle_name":"Truck 101","vehicle_type":"3AxlesTruck"}]
         invoice_batches=[[{"_id":"i1","transaction_id":"tx1","unit":"u1","tag_no":"tag1","amount":"2.50","toll_datetime":t.isoformat(),"entry_plaza":"Gate"}]]
         fake_trip={"trip_id":"trip1","vehicle_id":"u1","start":t.isoformat(),"end":(t+timedelta(minutes=10)).isoformat(),
-                   "vehicle_type_source":"unit_configuration",
+                   "vehicle_type_source":"unit_configuration","fleet_axle_class":"3AxlesTruck",
                    "distance_km":1.5,"vehicle_class":"truck3plus","tollguru_type":"3AxlesTruck",
                    "engine_warnings":[],"gps_points":[{"latitude":37.0,"longitude":-122.0,"timestamp":t.isoformat()}]}
         fake_event={"run_id":"test_run","event_id":"trip1:event:0","trip_id":"trip1","unit_id":"u1",
@@ -552,7 +622,7 @@ class PipelineTests(unittest.TestCase):
         t=datetime(2026,1,2,tzinfo=timezone.utc)
         event={"event_id":"e1","unit_id":"8555","timestamp":t,"plaza_name":"Exit 43",
                "raw":{"tagCost":"30.36","licensePlateCost":"41.18"},"trip_id":"t1","gps_confirmed":True}
-        base={"unit":"8555","toll_timestamp":t,"amount":Decimal("29.19"),"entry_location_name":"Exit 43","entry_plaza":"H43"}
+        base={"unit":"8555","tag_no":"007","toll_timestamp":t,"amount":Decimal("29.19"),"entry_location_name":"Exit 43","entry_plaza":"H43"}
         invoices = [dict(base,record_id="1",source_index=91,transaction_id="339188221122471"),
                     dict(base,record_id="2",source_index=2580,transaction_id="421808839653666")]
         trip={"trip_id":"t1","vehicle_id":"8555","start":t-timedelta(minutes=5),"end":t+timedelta(minutes=5)}

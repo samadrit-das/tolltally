@@ -73,7 +73,7 @@ export function MatchTypeGroups({ id, initialScope, initialTypes }: {
         </div>
         <details className="mt-3 text-xs text-muted-foreground">
           <summary className="cursor-pointer font-medium text-link">How match types are assigned</summary>
-          <p className="mt-2 max-w-3xl">GPS+Rate Match requires a linked toll event and a matching plaza. Tag optimization, plate overcharge, and violations require a recorded classification. Invoice credits include negative billed amounts.</p>
+          <p className="mt-2 max-w-3xl">Rate Match means the billed amount agrees with the reference rate. GPS+Rate Match also confirms the truck was near the billed plaza at the transaction time. Ambiguous passages need review. Specialized billing and policy statuses require verified evidence.</p>
         </details>
         <div className="mt-4 flex flex-wrap items-end justify-between gap-3 border-t pt-4">
           <TollDateForm key={JSON.stringify(scope)} scope={scope} onChange={(dates) => change(dates, selected)} />

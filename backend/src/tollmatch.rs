@@ -25,12 +25,20 @@ const QUALITY: &str = "tollmatch_quality_logs";
 const GAPS: &str = "tollmatch_gps_gaps";
 const EVENTS: &str = "tollmatch_toll_events";
 const UNBILLED: &str = "tollmatch_unbilled_tolls";
-const MISMATCHES: [&str; 5] = [
+const MISMATCHES: [&str; 13] = [
     "Duplicate",
     "Misread",
     "Max Toll",
     "Unmatched",
     "Unassigned",
+    "Non Optimal Tag",
+    "Plate Overcharge",
+    "Toll Overpaid",
+    "Violation",
+    "Off-policy Toll",
+    "Express Lane Overcharge",
+    "Misclassification",
+    "Potential Misuse",
 ];
 
 pub fn routes() -> Router<Database> {
@@ -362,11 +370,29 @@ async fn export(
         "duplicate_of_transaction_id",
         "match_reason_code",
         "match_reason",
+        "subtype",
+        "reason_code",
+        "confidence",
+        "disputable",
+        "billing_method_assumed",
+        "class_used",
+        "class_source",
+        "inferred_class",
+        "class_vote_scope",
+        "trip_class_votes",
+        "unit_class_votes",
+        "plaza_map_id",
+        "plaza_map_unverified",
     ];
+    let mut stages = vec![doc! {"$match":filters.invoice_filter(&id)?}];
+    insights::append_match_type_filter(&mut stages, &filters)?;
+    stages.extend([
+        doc! {"$sort":{"source_index":1,"_id":1}},
+        doc! {"$set":{"match_type":"$_type"}},
+    ]);
     let mut cursor = db
         .collection::<Document>(INVOICES)
-        .find(filters.invoice_filter(&id)?)
-        .sort(doc! {"source_index":1,"_id":1})
+        .aggregate(stages)
         .await
         .map_err(internal)?;
     let mut writer = csv::Writer::from_writer(Vec::new());

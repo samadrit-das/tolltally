@@ -194,6 +194,20 @@ def vehicle_class(config: dict) -> tuple[str, tuple[float, str]]:
     return key, (cruise, provider)
 
 
+def fleet_axle_class(config: dict) -> str | None:
+    """Return a supported class only when the fleet record gives an exact axle count."""
+    value = field(config, "axles", "axle_count", "number_of_axles")
+    if value is not None:
+        try:
+            axles = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return f"{int(axles)}AxlesTruck" if axles in (2, 3, 5) else None
+    kind = str(field(config, "vehicle_type", "type", "vehicle_class", "class") or "")
+    exact = re.fullmatch(r"([235])axles?truck", re.sub(r"[^a-z0-9]", "", kind.casefold()))
+    return f"{exact[1]}AxlesTruck" if exact else None
+
+
 def return_glitch(start: Point, far: Point, last_far: Point, returned: Point, max_kmh: float) -> str | None:
     outward_hours = (far.timestamp - start.timestamp).total_seconds() / 3600
     return_hours = (returned.timestamp - last_far.timestamp).total_seconds() / 3600

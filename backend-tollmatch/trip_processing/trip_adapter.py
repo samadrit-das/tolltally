@@ -60,6 +60,7 @@ def reconstruct(grouped, vehicle_configs=None, min_trip_km=MIN_TRIP_KM, *, bridg
             reconstructed = {**{k:v for k,v in trip.items() if k != "points"},
                            "run_engine_cleaning": cleaning,
                            "vehicle_type_source": type_source,
+                           "fleet_axle_class": engine.fleet_axle_class(config) if type_source not in ("default", "invoice_class") else None,
                            "engine_warnings": result["warnings"],
                            "gps_points": [{"latitude":p.latitude,"longitude":p.longitude,"timestamp":engine.point_time(p)} for p in trip["points"]]}
             if pricing and result["merged_boundaries"]:

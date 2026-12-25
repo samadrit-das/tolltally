@@ -1,5 +1,6 @@
 import json
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import re
 
@@ -13,12 +14,24 @@ DIRECTIONS = {
     "w": "WB", "wb": "WB", "west": "WB", "westbound": "WB",
 }
 
+FINDING_STATUSES = {
+    "max-toll": "Max Toll",
+    "non-optimal-tag": "Non Optimal Tag",
+    "plate-overcharge": "Plate Overcharge",
+    "overpaid": "Toll Overpaid",
+    "violation": "Violation",
+    "off-policy": "Off-policy Toll",
+    "express-overcharge": "Express Lane Overcharge",
+    "misclassification": "Misclassification",
+    "potential-misuse": "Potential Misuse",
+}
+
 
 def direction(value, code=None):
     if value:
         return DIRECTIONS.get(value.casefold().replace(" ", ""), value.upper())
     trailing = re.search(r"(NB|SB|EB|WB)(?:-\d+)?$", code or "", re.IGNORECASE)
-    return trailing[1].upper() if trailing and re.search(r"\d", code) else ""
+    return trailing[1].upper() if trailing and (re.search(r"\d", code) or len(code) == 2) else ""
 
 
 def plaza_key(agency, code, travel_direction=None):
@@ -48,8 +61,19 @@ def load_evidence(path=None):
     for record in records.get("billing", []):
         key = (record["agency"].strip().upper(), identifier(record["transaction_id"]))
         if record.get("verified"):
-            if not record.get("source") or record.get("billing_method") not in ("tag", "plate"):
-                raise ValueError(f"Verified transaction {key} requires a billing method and an evidence source")
+            method, finding = record.get("billing_method"), record.get("finding")
+            if (not all(key) or not record.get("source")
+                    or (method is None and finding is None)
+                    or (method is not None and method not in ("tag", "plate"))
+                    or (finding is not None and finding not in FINDING_STATUSES)):
+                raise ValueError(f"Verified transaction {key} requires a source and a supported billing method or finding")
+            if record.get("expected_rate") is not None:
+                try:
+                    rate = Decimal(str(record["expected_rate"]))
+                except InvalidOperation:
+                    rate = None
+                if rate is None or not rate.is_finite() or rate < 0:
+                    raise ValueError(f"Verified transaction {key} has an invalid expected rate")
             if key in billing and billing[key] != record:
                 raise ValueError(f"Conflicting billing evidence for transaction {key}")
             billing[key] = record

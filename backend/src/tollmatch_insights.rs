@@ -49,7 +49,7 @@ fn comparison() -> [Document; 2] {
     let mut branches = MATCH_TYPES.iter().map(|(key, label)| {
         doc! {"case":{"$in":["$_recorded_type", [*key, &label.to_ascii_lowercase()]]},"then":*key}
     }).collect::<Vec<_>>();
-    branches.push(doc! {"case":{"$lt":["$_billed",0]},"then":"refund"});
+    branches.push(doc! {"case":{"$and":[{"$ne":["$_billed",null]},{"$lt":["$_billed",0]}]},"then":"refund"});
     for (status, key) in [
         ("Duplicate", "duplicate"),
         ("Max Toll", "max-toll"),
@@ -57,6 +57,16 @@ fn comparison() -> [Document; 2] {
         ("Unassigned", "unassigned"),
         ("Unmatched", "unmatched"),
         ("No GPS", "no-gps"),
+        ("Review", "review"),
+        ("Refund", "refund"),
+        ("Non Optimal Tag", "non-optimal-tag"),
+        ("Plate Overcharge", "plate-overcharge"),
+        ("Toll Overpaid", "overpaid"),
+        ("Violation", "violation"),
+        ("Off-policy Toll", "off-policy"),
+        ("Express Lane Overcharge", "express-overcharge"),
+        ("Misclassification", "misclassification"),
+        ("Potential Misuse", "potential-misuse"),
     ] {
         branches.push(doc! {"case":{"$eq":["$status",status]},"then":key});
     }
@@ -90,6 +100,15 @@ fn match_keys(filters: &Filters) -> Result<Vec<&str>, Error> {
         return Err(bad("Unknown match type"));
     }
     Ok(keys)
+}
+
+pub(super) fn append_match_type_filter(stages: &mut Vec<Document>, filters: &Filters) -> Result<(), Error> {
+    let keys = match_keys(filters)?;
+    stages.extend(comparison());
+    if !keys.is_empty() {
+        stages.push(doc! {"$match":{"_type":{"$in":keys}}});
+    }
+    Ok(())
 }
 
 fn totals(key: Bson) -> Document {
@@ -165,7 +184,6 @@ pub(super) async fn units_by_type(
 ) -> Result<Json<Value>, Error> {
     let db = database(&state);
     run(&db, &id).await?;
-    let keys = match_keys(&filters)?;
     let (page, limit, skip) = filters.pagination();
     let mut stages = vec![doc! {"$match":filters.invoice_filter(&id)?}];
     if let Some(search) = filters
@@ -179,10 +197,7 @@ pub(super) async fn units_by_type(
         }
         stages.push(doc! {"$match":{"$expr":{"$gte":[{"$indexOfCP":[normalized("$unit_id"),{"$literal":search.to_lowercase()}]},0]}}});
     }
-    stages.extend(comparison());
-    if !keys.is_empty() {
-        stages.push(doc! {"$match":{"_type":{"$in":keys}}});
-    }
+    append_match_type_filter(&mut stages, &filters)?;
     stages.extend([
         totals(doc! {"type":"$_type","unit":{"$ifNull":["$unit_id",null]}}.into()),
         doc! {"$sort":{"_id.type":1,"invoice_count":-1,"_id.unit":1}},
@@ -213,18 +228,15 @@ pub(super) async fn invoice_page(
     filters: &Filters,
     mismatches_only: bool,
 ) -> Result<Json<Value>, Error> {
-    let keys = match_keys(filters)?;
     let (page, limit, skip) = filters.pagination();
     let mut stages = vec![doc! {"$match":filters.invoice_filter(id)?}];
     if mismatches_only {
         stages.push(doc! {"$match":{"status":{"$in":MISMATCHES.to_vec()}}});
     }
-    if !keys.is_empty() {
-        stages.extend(comparison());
-        stages.push(doc! {"$match":{"_type":{"$in":keys}}});
-    }
+    append_match_type_filter(&mut stages, filters)?;
     stages.push(doc! {"$facet":{
         "items":[{"$sort":invoice_sort(filters)?},{"$skip":skip as i64},{"$limit":i64::from(limit)},
+            {"$set":{"match_type":"$_type"}},
             {"$unset":["_type","_billed","_expected","_difference","_recorded_type"]}],
         "count":[{"$count":"total"}],
     }});

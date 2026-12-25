@@ -4,7 +4,7 @@ from database.mongodb import Store
 from ingestion.gps_ingestion import _parse_timestamp
 from ingestion.identifiers import identifier
 from reconciliation.status_classifier import (
-    GPS_WINDOW_SECONDS, coordinates, plaza_coordinates, plaza_distance, timestamp, GPS_RADIUS_METERS,
+    GPS_WINDOW_SECONDS, INVOICE_GPS_WINDOW_SECONDS, coordinates, plaza_coordinates, plaza_distance, timestamp, GPS_RADIUS_METERS,
 )
 
 
@@ -13,7 +13,7 @@ def confirm_saved_gps(store, trips, events, candidate_ids, invoices=(), source=N
     by_trip = {trip["trip_id"]: trip for trip in trips}
     sources = defaultdict(lambda: defaultdict(list))
     for event in events:
-        if event.get("gps_distance_meters") is not None or event["event_id"] not in candidate_ids:
+        if event.get("gps_observed_at") is not None or event["event_id"] not in candidate_ids:
             continue
         trip = by_trip.get(event.get("trip_id")) or {}
         ref = trip.get("gps_points_ref") or {}
@@ -53,7 +53,8 @@ def confirm_saved_gps(store, trips, events, candidate_ids, invoices=(), source=N
         for unit, records in units.items():
             for record in records:
                 stamp = record[0]
-                for bucket in range(int((stamp-GPS_WINDOW_SECONDS)//60), int((stamp+GPS_WINDOW_SECONDS)//60)+1):
+                window = INVOICE_GPS_WINDOW_SECONDS if record[1] is None else GPS_WINDOW_SECONDS
+                for bucket in range(int((stamp-window)//60), int((stamp+window)//60)+1):
                     buckets[(unit, bucket)].append(record)
         with store.client[database][collection].find(query, projection).batch_size(5000) as cursor:
             for row in cursor:
@@ -75,15 +76,17 @@ def confirm_saved_gps(store, trips, events, candidate_ids, invoices=(), source=N
                     continue
                 save_point = False
                 for expected, event, location, start, end in nearby:
-                    if abs(expected-seconds) > GPS_WINDOW_SECONDS:
+                    window = INVOICE_GPS_WINDOW_SECONDS if event is None else GPS_WINDOW_SECONDS
+                    if abs(expected-seconds) > window:
                         continue
                     if event is None:
                         save_point = True
                     elif start <= stamp <= end:
                         distance = plaza_distance(position, location)
-                        if event.get("gps_distance_meters") is None or distance < event["gps_distance_meters"]:
+                        if event.get("gps_observed_at") is None or distance < event["gps_distance_meters"]:
                             event["gps_distance_meters"] = distance
                             event["gps_confirmed"] = distance <= GPS_RADIUS_METERS
+                            event["gps_observed_at"] = stamp
                 if save_point:
                     points[unit].append({"timestamp": stamp, "latitude": position[0], "longitude": position[1]})
     return points

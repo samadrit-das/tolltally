@@ -2,6 +2,8 @@
 
 TollTally imports vehicle CSVs and GPS Parquet files, detects trips with the existing Day 2 Python engine, and calculates tolls per trip. Axum writes the canonical results to MongoDB and serves the dashboard APIs.
 
+For invoice reconciliation, start with the [TollMatch data-flow diagram](docs/architecture/tollmatch-architecture.md), [codebase guide](docs/tollmatch-codebase-guide.md), or [runbook](docs/tollmatch-runbook.md).
+
 ## Docker Compose
 
 Prerequisites are Docker Desktop or Docker Engine with the Compose plugin and, for paid calculations, TollGuru GPS Tracks credentials. From the repository root:
