@@ -211,7 +211,7 @@ export function InvoiceTable({ rows, id, scope, head }: {
                 {row.match_type && <div><dt className="inline font-medium">Invoice billing method · </dt><dd className="inline">{row.invoice_payment_method === 'tag' ? 'Tag' : row.invoice_payment_method === 'plate' ? 'License plate' : 'Unknown'}</dd></div>}
                 {row.tag_rate != null && <div><dt className="inline font-medium">Reference tag rate · </dt><dd className="inline">{money(row.tag_rate)}</dd></div>}
                 {row.plate_rate != null && <div><dt className="inline font-medium">Reference plate rate · </dt><dd className="inline">{money(row.plate_rate)}</dd></div>}
-                {row.gps_confirmed && <div>GPS point near the toll passage</div>}
+                {row.match_type !== 'rate' && row.gps_confirmed && <div>GPS point near the toll passage</div>}
                 {row.match_time_difference_seconds != null && <div><dt className="inline font-medium">Time difference · </dt><dd className="inline">{row.match_time_difference_seconds} s</dd></div>}
                 {row.match_reason && <div><dt className="inline font-medium">Reason · </dt><dd className="inline">{row.match_reason}</dd></div>}
               </dl>
@@ -229,6 +229,9 @@ export function InvoiceTable({ rows, id, scope, head }: {
 }
 
 function InvoiceTrip({ row, id, scope }: { row: Invoice; id: string; scope: DateScope }) {
+  if (row.match_type === 'rate') {
+    return <span className="text-muted-foreground">GPS preview is unavailable because only the rate was matched.</span>;
+  }
   const trip = row.matched_trip_id || row.covering_trip_id;
   if (trip) {
     return <Link href={runHref(id, `/trips/${encodeURIComponent(trip)}`, scope)} className={linkStyle}>
