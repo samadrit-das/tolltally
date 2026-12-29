@@ -6,6 +6,7 @@ import { EmptyState, SectionCard, StatusBadge, type Tone } from '@/components/sh
 import { Button } from '@/components/ui/button';
 import { useExpensiveRoads, useFlaggedTrips, useGpsHealth, useTolls, useTrips, useVehicleConfig } from '@/hooks/use-tolltally';
 import { formatCurrency, formatDateTime, formatPercent } from '@/lib/format';
+import { formatTollTransactionTime } from '@/lib/toll-time';
 import { isHttpMode } from '@/services/api';
 import type { GpsHealthReport, Severity } from '@/types';
 
@@ -50,7 +51,7 @@ function RecentTransactionsCard() {
                 <li key={toll.id} className="flex items-center justify-between gap-3 py-3">
                   <div className="min-w-0">
                     <p className="truncate text-sm font-medium">{toll.facilityName}</p>
-                    <p className="text-xs text-muted-foreground">{formatDateTime(toll.timestamp)}</p>
+                    <p className="text-xs text-muted-foreground">{formatTollTransactionTime(toll)}</p>
                   </div>
                   <span className="shrink-0 text-sm font-semibold tabular-nums">{formatCurrency(toll.calculatedToll, toll.currency)}</span>
                 </li>

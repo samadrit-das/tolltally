@@ -192,6 +192,8 @@ export interface TollTransaction {
   paymentRates?: Record<string, number>;
   entryTime?: string | null;
   exitTime?: string | null;
+  entryLocation?: { lat: number; lng: number };
+  exitLocation?: { lat: number; lng: number };
 }
 
 export interface TripDetails extends Trip {

@@ -9,6 +9,7 @@ import { DataState } from '@/components/shared/data-state';
 import { EmptyState, PageHeader, Pagination, SearchField, SectionCard, StatusBadge } from '@/components/shared/ui-kit';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { formatDateTime, formatInteger, formatKm } from '@/lib/format';
+import { formatTollDateTime, tollEventTimeZone } from '@/lib/toll-time';
 import { pathWithQuery, request } from '@/services/http-api';
 import { fleetPath, runHref, type DateScope, type Invoice, type Page, type TollEvent, type Trip, type TripDetails } from '@/services/tollmatch-api';
 import { InvoiceTable, linkStyle, money, TollEventTable } from './run-views';
@@ -73,7 +74,7 @@ function eventMarkers(event: TollEvent, highlighted: boolean) {
     .map((endpoint) => ({ ...marker, lat: endpoint?.lat ?? null, lng: endpoint?.lng ?? null, facilityName: endpoint?.name ?? 'Toll plaza' }));
 }
 
-export type TripEvidence = { evidence?: string; toll_time?: string; toll_event?: string };
+export type TripEvidence = { evidence?: string; toll_time?: string; toll_event?: string; toll_zone?: string };
 
 function Evidence({ data, id, scope, context }: { data: TripDetails; id: string; scope: DateScope; context: TripEvidence }) {
   const [search, setSearch] = useState('');
@@ -99,6 +100,8 @@ function Evidence({ data, id, scope, context }: { data: TripDetails; id: string;
     return { ...point, timestamp, afterGap: gapEnds.has(timestamp) };
   });
   const invoiceTime = context.toll_time ? Date.parse(context.toll_time) : NaN;
+  const linkedEvent = events.find((event) => event.event_id === context.toll_event);
+  const invoiceZone = context.toll_zone || (linkedEvent && tollEventTimeZone(linkedEvent));
   let closestPoint: (typeof route)[number] | undefined;
   let closestTimeDifference = 5 * 60 * 1000;
   for (const point of route) {
@@ -118,7 +121,7 @@ function Evidence({ data, id, scope, context }: { data: TripDetails; id: string;
     <SectionCard className="gap-2 py-2" title="Trip GPS" description={context.evidence === 'linked'
       ? 'TollMatch linked the invoice to a calculated toll passage on this trip.'
       : context.evidence === 'covering' ? 'The invoice time falls within this trip. Use the route to check where the truck was traveling.' : undefined}>
-      {Number.isFinite(invoiceTime) && <p className="mb-2 text-xs text-muted-foreground">Invoice time {formatDateTime(context.toll_time ?? null)}{closestPoint ? ' · Nearest GPS point marked in purple' : ''}</p>}
+      {Number.isFinite(invoiceTime) && <p className="mb-2 text-xs text-muted-foreground">Invoice time {formatTollDateTime(context.toll_time ?? null, invoiceZone)}{closestPoint ? ' · Nearest GPS point marked in purple' : ''}</p>}
       {route.length ? <TripRouteMap route={route} gaps={mapGaps} tolls={tolls} focusPoint={closestPoint} />
         : <EmptyState title="GPS trace unavailable for this trip" description="The calculated toll events and linked invoice lines are listed below." />}
     </SectionCard>

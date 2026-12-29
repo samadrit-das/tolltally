@@ -33,8 +33,16 @@ The command updates the saved reconciliation for that run and prints the export 
 | Supply invoice clocks recorded in local time | Add `--invoice-timezone-map path/to/profile.json`. The recognized October feed gets its reviewed profile automatically. Use `--gps-timezone` for a GPS source with naive local timestamps. |
 | Use explicit fleet axle counts | Add `--vehicle-collection COLLECTION` if the run metadata does not already identify the fleet master collection. |
 | Request missing class quotes for linked passages | Add `--reprice-classes` to a full compare-only replay. This uses the configured TollGuru endpoint and sends saved GPS traces for uncached quotes. Existing quotes are reused. |
-| Recalculate all passage events from saved trips | Run `python main.py --price-existing-trips --run-id RUN_ID`. This calls TollGuru using the saved trip configuration, then reconciles the invoices. |
+| Recalculate all passage events from saved trips | Run `python main.py --price-existing-trips --run-id RUN_ID`. This calls TollGuru using the fleet axle class when available and the saved trip configuration otherwise, then reconciles the invoices. |
 | Build trips and passages from a fresh input | Run `python main.py` for MongoDB inputs, or pass both `--gps path/to/gps.parquet` and `--invoice path/to/invoices.csv`. |
+
+### Check official agency rates
+
+The [official rate catalog](../backend-tollmatch/reconciliation/official_agency_rates.json) is loaded automatically. Pass `--rate-table PATH` to use a reviewed catalog instead. Entries carry a source URL, local timezone, effective date range, and plaza or entry and exit identifiers. The catalog also records source leads for agencies whose rates still need a plaza crosswalk or other evidence. Its `until` date is exclusive.
+
+The invoice details, audit, and exports report the official check alongside the provider comparison. A published amount can become the expected charge when the invoice has a linked passage, a verified fleet axle class, and a known billing method, and the applicable schedule is unique. If height, an account discount, direction, or a similar condition is unresolved, a published amount remains a reference. A default or inferred axle class stays unverified. The amount on the invoice never selects the official rate. For confirmed tag or plate billing that is absent from the invoice extract, pass a reviewed transaction evidence file with `--evidence PATH`.
+
+Reuse the saved trips and provider events with the compare-only command above. Add `--reprice-classes` to the full comparison if you also want missing axle quotes from TollGuru. `--price-existing-trips` refreshes every provider quote from saved GPS and trip boundaries.
 
 Install this pipeline's dependencies with `python -m pip install -r requirements.txt` from `backend-tollmatch`. Its default MongoDB database is `tollmatch`. The Rust API reads `tollmatch` by default and can be pointed at another database using `TOLLMATCH_DB`. External pricing uses `TOLLGURU_API_URL` and `TOLLGURU_API_KEY`.
 

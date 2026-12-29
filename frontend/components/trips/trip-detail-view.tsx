@@ -12,6 +12,7 @@ import { Button } from '@/components/ui/button';
 import { refreshAllData, useTrip, useVehicleConfig } from '@/hooks/use-tolltally';
 import { getErrorMessage } from '@/lib/errors';
 import { formatCurrency, formatDateTime, formatDuration, formatInteger, formatKm, formatTime } from '@/lib/format';
+import { formatTollTransactionTime } from '@/lib/toll-time';
 import { api, isHttpMode } from '@/services/api';
 import { knownTripCosts } from '@/services/explorer-models';
 import { TollPriceScenarios } from '@/components/shared/toll-price-scenarios';
@@ -169,7 +170,7 @@ export function TripDetailView({ tripId, embedded = false }: { tripId: string; e
                       <div className="min-w-0">
                         <p className="truncate font-medium">{toll.facilityName}</p>
                         <p className="text-xs text-muted-foreground">
-                          {toll.entryName} → {toll.exitName} · {formatTime(toll.timestamp)}
+                          {toll.entryName} → {toll.exitName} · {formatTollTransactionTime(toll)}
                         </p>
                         {toll.tollType !== 'unknown' && <p className="text-xs capitalize text-muted-foreground">{toll.tollType.replaceAll('_', ' ')}</p>}
                         {toll.paymentRates && Object.keys(toll.paymentRates).length > 0 && <ul className="mt-1 flex flex-wrap gap-x-2 text-xs text-muted-foreground" aria-label="Payment-method prices">

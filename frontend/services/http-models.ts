@@ -217,6 +217,8 @@ export function mapToll(row: ApiToll): TollTransaction {
     facilityName, road: row.road ?? 'Unknown road', tollType: row.toll_type ?? 'unknown',
     detection: null, entryName: row.entry_name ?? '—', exitName: row.exit_name ?? '—',
     entryTime: row.entry_time, exitTime: row.exit_time, timestamp: row.timestamp ?? row.exit_time ?? row.entry_time ?? null,
+    entryLocation: row.entry_coordinates ? { lng: row.entry_coordinates[0], lat: row.entry_coordinates[1] } : undefined,
+    exitLocation: row.exit_coordinates ? { lng: row.exit_coordinates[0], lat: row.exit_coordinates[1] } : undefined,
     calculatedToll: row.charge != null && row.currency ? displayAmount(row.charge, row.currency) : null,
     currency: row.currency ? displayCurrency(row.currency) : null, status: row.charge == null ? 'uncertain' : 'calculated',
     chargeBasis: row.charge_basis, rates: {}, paymentRates: row.payment_rates && Object.fromEntries(

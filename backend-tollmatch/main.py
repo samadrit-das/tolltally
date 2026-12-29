@@ -16,6 +16,7 @@ from quality.data_quality import QualityLog
 from trip_processing.trip_processor import process_trips
 from trip_processing.trip_adapter import ticket_bridge_pricing
 from toll_processing.toll_calculator import price_trip
+from reconciliation.official_rates import DEFAULT_RATE_TABLE, load_official_rates
 from reconciliation.status_classifier import MISMATCH_STATUSES, reconcile, build_reconcile_index, trip_candidate_event_ids
 from reconciliation.saved_gps import confirm_saved_gps
 from database.mongodb import Store
@@ -310,9 +311,29 @@ def price_existing_trips(store, run_id, args):
     quality=QualityLog(run_id)
     try:
         run=store.db.tollmatch_pipeline_runs.find_one({"run_id":run_id}) or {"run_id":run_id,"started_at":datetime.now(timezone.utc)}
+        inputs = run.get("inputs") or {}
         trips=list(store.db.tollmatch_trips.find({"run_id":run_id},{"_id":0}).sort("start",1))
         if not trips:
             raise ValueError(f"No saved trips found for run {run_id}. Run trip detection first.")
+        fleet = saved_fleet_classes(store, args, inputs)
+        for trip in trips:
+            axle_class = fleet.get(identifier(trip.get("vehicle_id"))) or trip.get("fleet_axle_class")
+            if axle_class:
+                trip.update(fleet_axle_class=axle_class, tollguru_type=axle_class, vehicle_type_source="fleet")
+        explicit_invoice_source = args.invoice_db or args.invoice_collection
+        invoice_db = args.invoice_db or (inputs.get("invoice_database") if not explicit_invoice_source else None)
+        invoice_collection = args.invoice_collection or (inputs.get("invoice_collection") if not explicit_invoice_source else None)
+        db,collection,count,headers=Store.discover_invoice_collection(client,args.source_db,invoice_collection,invoice_db,config.MONGO_DB,args.gps_collection)
+        apply_known_invoice_timezones(args, db, collection, client)
+        invoice_source = client[db][collection]
+        invoice_query = {}
+        if collection == "tollmatch_invoices_raw":
+            scope = {"run_id": run_id}
+            if invoice_source.find_one(scope, {"_id": 1}):
+                invoice_query = scope
+                count = invoice_source.count_documents(scope)
+            elif invoice_source.find_one({"run_id": {"$exists": True}}, {"_id": 1}):
+                raise ValueError(f"No invoices for {run_id} in {db}.{collection}. Select its source invoice collection.")
 
         # Read source GPS once per unit, concurrently, and share it across that unit's trips.
         source_groups={}
@@ -395,13 +416,11 @@ def price_existing_trips(store, run_id, args):
         store.replace_run_rows("tollmatch_quality_logs",run_id,"record_id",format_quality_docs(quality))
         store.update_run(run_id,run)
 
-        db,collection,count,headers=Store.discover_invoice_collection(client,args.source_db,args.invoice_collection,args.invoice_db,config.MONGO_DB,args.gps_collection)
-        apply_known_invoice_timezones(args, db, collection, client)
         store.prepare_reconciliation_stage(run_id,{**run,"stage":"matching_invoices"},clear_invoices=not (db==args.trips_db and collection=="tollmatch_invoices_raw"))
         gaps=list(store.db.tollmatch_gps_gaps.find({"run_id":run_id}, {"_id":0}))
         invoices=[]; invalid=0
         match_bar=ProgressBar("[3/3] Comparing invoices")
-        for batch in Store.iter_invoice_batches(client,db,collection,batch_size=args.invoice_batch_size):
+        for batch in Store.iter_invoice_batches(client,db,collection,batch_size=args.invoice_batch_size,query=invoice_query):
             inv,stats=load_invoice_records(batch,quality,headers=headers,index_offset=len(invoices),timezones=args.invoice_timezones)
             invoices.extend(inv)
             invalid+=stats.get("invalid_rows",0)
@@ -417,6 +436,7 @@ def price_existing_trips(store, run_id, args):
         match_bar.update(offset,offset); match_bar.finish()
         invoice_stats={"records_received":offset,"invalid_rows":invalid,"source_headers":headers}
         run.update({"status":"completed","stage":"completed","completed_at":datetime.now(timezone.utc),
+                    "rate_table_path":args.rate_table,
                     "pricing_summary":summary,"statistics":{"trip_count":len(trips),"toll_event_count":len(events),
                     "total_calculated_cost":total_cost,"invoice_count":offset,"unbilled_count":len(unbilled),
                     "reconciliation_summary":dict(counts),"invoice":invoice_stats,"quality":quality.summary()}})
@@ -432,19 +452,29 @@ def price_existing_trips(store, run_id, args):
     finally:
         client.close()
 
+def saved_fleet_classes(store, args, inputs):
+    collection = args.vehicle_collection or inputs.get("vehicle_collection")
+    database = inputs.get("gps_database") or args.source_db
+    if not collection:
+        return {}
+    from trip_processing.trip_adapter import engine_module
+
+    engine = engine_module()
+    return {identifier(record.get("vehicle_id") or record.get("unit_id") or record.get("unit")):
+            engine.fleet_axle_class(record) for record in store.client[database][collection].find({})}
+
+
 def reconcile_with_gps(store, args, invoices, events, trips, gaps, run_id, source=None, points=None,
-                       artifacts=None, vehicle_records=()):
+                       artifacts=None, fleet=None):
     index = build_reconcile_index(events, trips, gaps)
     ids = trip_candidate_event_ids(invoices, index, config.MATCH_WINDOW_MINUTES, args.evidence[0])
     raw_points = confirm_saved_gps(store, trips, events, ids, invoices, source,
                                    default_timezone=args.gps_timezone)
     from reconciliation.repricing import reprice_linked_trips
-    from trip_processing.trip_adapter import engine_module
 
-    fleet = {identifier(record.get("vehicle_id") or record.get("unit_id") or record.get("unit")):
-             engine_module().fleet_axle_class(record) for record in vehicle_records}
-    trips = [dict(trip, fleet_axle_class=fleet.get(identifier(trip.get("vehicle_id"))) or trip.get("fleet_axle_class"))
-             for trip in trips]
+    if fleet:
+        trips = [dict(trip, fleet_axle_class=fleet.get(identifier(trip.get("vehicle_id"))) or trip.get("fleet_axle_class"))
+                 for trip in trips]
     def alternate_rates(linked, passages):
         result, stats = reprice_linked_trips(
             store, run_id, linked, passages, url=config.TOLLGURU_API_URL, key=config.TOLLGURU_API_KEY,
@@ -457,7 +487,8 @@ def reconcile_with_gps(store, args, invoices, events, trips, gaps, run_id, sourc
 
     return reconcile(invoices, events, trips, gaps, run_id, config.MATCH_WINDOW_MINUTES,
                      evidence=args.evidence, gps_points=points if points is not None else raw_points,
-                     alternative_pricer=alternate_rates if artifacts is not None else None, artifacts=artifacts)
+                     alternative_pricer=alternate_rates if artifacts is not None else None, artifacts=artifacts,
+                     official_rates=getattr(args, "official_rates", None))
 
 
 def classification_audit(run_id, before, comparisons, unbilled, artifacts):
@@ -467,7 +498,8 @@ def classification_audit(run_id, before, comparisons, unbilled, artifacts):
     sample_fields = ("transaction_id", "unit_id", "agency", "entry_plaza", "exit_plaza", "toll_timestamp",
                      "match_type", "subtype", "reason_code", "confidence", "disputable", "matched_toll_event_id",
                      "match_time_difference_seconds", "gps_distance_meters", "class_used", "class_source",
-                     "billing_method_assumed", "billed_amount", "expected_rate", "delta")
+                     "billing_method_assumed", "billed_amount", "expected_rate", "delta",
+                     "official_rate_status", "official_rate", "official_rate_sources")
     for row in sorted(comparisons, key=lambda row: (row["source_index"], row["record_id"])):
         group = samples.setdefault(row["match_type"], [])
         if len(group) < 10:
@@ -496,6 +528,7 @@ def classification_audit(run_id, before, comparisons, unbilled, artifacts):
         "reason_codes": counts(comparisons, "reason_code"), "subtypes": counts(comparisons, "subtype"),
         "class_sources": counts(comparisons, "class_source"), "class_vote_scopes": counts(comparisons, "class_vote_scope"),
         "repricing": artifacts.get("repricing", {}), "unique_passages": artifacts["unique_passages"],
+        "official_rate_statuses": counts(comparisons, "official_rate_status"),
         "linked_passages": artifacts["linked_passages"], "unbilled_passages": len(unbilled),
         "unbilled_reasons": counts(unbilled, "unbilled_reason"),
         "plaza_maps": {"verified": len(verified), "unverified": len(artifacts["plaza_maps"])-len(verified),
@@ -611,13 +644,11 @@ def compare_saved_tolls(store, args, start, end):
     source = ((inputs["gps_database"], inputs["gps_collection"], None)
               if inputs.get("gps_database") and inputs.get("gps_collection")
               else (store.db.name, "tollmatch_gps_raw", run_id))
-    fleet_collection = args.vehicle_collection or inputs.get("vehicle_collection")
-    fleet_db = inputs.get("gps_database") or args.source_db
-    vehicle_records = (list(store.client[fleet_db][fleet_collection].find({})) if fleet_collection else ())
+    fleet = saved_fleet_classes(store, args, inputs)
     artifacts = {}
     previous = store.reconciliation_for_run(run_id)
     comparisons, unbilled = reconcile_with_gps(store, args, invoices, events, trips, gaps, run_id, source,
-                                              artifacts=artifacts, vehicle_records=vehicle_records)
+                                              artifacts=artifacts, fleet=fleet)
     counts = dict(Counter(row["status"] for row in comparisons))
     audit = classification_audit(run_id, previous, comparisons, unbilled, artifacts)
     changes = None
@@ -633,6 +664,7 @@ def compare_saved_tolls(store, args, start, end):
             "gps_confirmed_toll_events": sum(bool(event.get("gps_confirmed")) for event in events),
             "match_types": dict(Counter(row["match_type"] for row in comparisons)),
             "reason_codes": dict(Counter(row["match_reason_code"] for row in comparisons)),
+            "official_rate_statuses": audit["official_rate_statuses"],
             "status_changes": changes, "unbilled_passages": len(unbilled), "class_sources": audit["class_sources"],
             "plaza_maps": audit["plaza_maps"], "repricing": audit["repricing"],
             "mismatch_amount": sum(row["delta"] or Decimal(0) for row in comparisons
@@ -663,9 +695,11 @@ def compare_saved_tolls(store, args, start, end):
         **previous_stats, "trip_count": len(trips), "toll_event_count": len(events),
         "invoice_count": len(comparisons), "unbilled_count": len(unbilled),
         "reconciliation_summary": counts, "invoice": invoice_stats, "quality": quality_summary,
+        "official_rate_statuses": audit["official_rate_statuses"],
     }
     run.update({"run_id": run_id, "stage": "completed", "status": "completed",
                 "completed_at": datetime.now(timezone.utc), "matching_window_minutes": config.MATCH_WINDOW_MINUTES,
+                "rate_table_path": args.rate_table,
                 "statistics": statistics})
     for field in ("failed_stage", "failed_at", "error"):
         run.pop(field, None)
@@ -701,8 +735,9 @@ def main(argv=None):
     ap.add_argument("--invoice-db",help="MongoDB database containing invoices; auto-discovered when omitted")
     ap.add_argument("--invoice-collection",default=config.MONGO_INVOICE_COLLECTION or None,help="MongoDB invoice collection; auto-detected when omitted")
     ap.add_argument("--invoice-timezone-map",help="JSON timezone rules for the invoice source")
-    ap.add_argument("--vehicle-collection", help="Fleet master collection to use for compare-only classification")
-    ap.add_argument("--from",dest="from_date"); ap.add_argument("--to",dest="to_date"); ap.add_argument("--toll-zones"); ap.add_argument("--rate-table")
+    ap.add_argument("--vehicle-collection", help="Fleet master collection for saved-trip pricing and reconciliation")
+    ap.add_argument("--from",dest="from_date"); ap.add_argument("--to",dest="to_date"); ap.add_argument("--toll-zones")
+    ap.add_argument("--rate-table", default=str(DEFAULT_RATE_TABLE), help="Dated official agency rate catalog JSON")
     ap.add_argument("--trip-geofences", help="GeoJSON facility polygons for identifying trip-ending stays")
     ap.add_argument("--vehicle-batch-size",type=int,default=config.VEHICLE_BATCH_SIZE,help="Number of vehicles per trip-calculation batch (default: 10)")
     ap.add_argument("--trip-workers",type=int,default=config.TRIP_WORKERS,help="Number of vehicles to process in parallel for trip detection (default: 4)")
@@ -736,6 +771,7 @@ def main(argv=None):
     if args.expected_invoices is not None and (not args.compare_only or args.expected_invoices < 1):
         ap.error("--expected-invoices requires --compare-only and a positive count")
     args.evidence = load_evidence(args.evidence)
+    args.official_rates = load_official_rates(args.rate_table)
     args.invoice_timezones=load_invoice_timezones(args.invoice_timezone_map) if args.invoice_timezone_map else None
     args.trips_db=args.trips_db or args.source_db
     if config.GAP_FLAG_MINUTES <= 0 or config.MATCH_WINDOW_MINUTES <= 0: raise ValueError("Gap and matching thresholds must be positive")
@@ -1011,7 +1047,7 @@ def main(argv=None):
                 store.finalize_reconciliation_stage(run_id,unbilled,format_quality_docs(quality),run)
         else:
             match_bar=ProgressBar("[5/6] Matching with invoices")
-            rec,unbilled=reconcile(invoices,events,trips,gaps,run_id,config.MATCH_WINDOW_MINUTES,progress=match_bar.update,evidence=args.evidence,gps_points=grouped)
+            rec,unbilled=reconcile(invoices,events,trips,gaps,run_id,config.MATCH_WINDOW_MINUTES,progress=match_bar.update,evidence=args.evidence,gps_points=grouped,official_rates=args.official_rates)
             match_bar.finish()
             for row in rec:
                 if row["status"]=="Unassigned":

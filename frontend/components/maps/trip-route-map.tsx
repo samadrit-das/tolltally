@@ -1,7 +1,8 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
-import { formatCurrency, formatDateTime } from '@/lib/format';
+import { formatCurrency } from '@/lib/format';
+import { formatTollDateTime, locationTimeZone } from '@/lib/toll-time';
 import type { Map as LeafletMap } from 'leaflet';
 import type { GpsGap, GpsPoint, TollTransaction } from '@/types';
 
@@ -87,7 +88,7 @@ export function TripRouteMap({ route, gaps, tolls, focusPoint }: TripRouteMapPro
 
       if (focusPoint) {
         L.circleMarker([focusPoint.lat, focusPoint.lng], { radius: 6, color: '#6e359c', fillColor: '#b894d8', fillOpacity: 1 })
-          .bindTooltip(`GPS near invoice time · ${formatDateTime(focusPoint.timestamp)}`)
+          .bindTooltip(`GPS near invoice time · ${formatTollDateTime(focusPoint.timestamp, locationTimeZone(focusPoint))}`)
           .addTo(map);
       }
 

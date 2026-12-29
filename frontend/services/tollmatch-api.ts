@@ -108,6 +108,14 @@ export interface Invoice {
   unit_id: string | null;
   tag_no: string | null;
   toll_timestamp: string | null;
+  toll_timezone?: string | null;
+  official_rate_status?: string | null;
+  official_tag_rate?: Amount;
+  official_plate_rate?: Amount;
+  official_rate?: Amount;
+  official_rate_delta?: Amount;
+  official_rate_sources?: string | null;
+  matched_toll_location?: { lat: number; lng: number };
   posting_date: string | null;
   agency: string | null;
   entry_plaza: string | null;
@@ -157,6 +165,7 @@ export interface TollEvent {
   currency: string | null;
   payment_method: string | null;
   vehicle_class: string | null;
+  distance_based?: boolean;
   raw?: {
     lat?: number;
     lng?: number;

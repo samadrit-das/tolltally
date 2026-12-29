@@ -402,7 +402,8 @@ def price_outcome(billed, decision, gps, verified_finding=None):
 
 
 def reconcile(invoices, events, trips, gaps, run_id, window_minutes=30,
-              progress=None, *, evidence=None, gps_points=None, alternative_pricer=None, artifacts=None):
+              progress=None, *, evidence=None, gps_points=None, alternative_pricer=None, artifacts=None,
+              official_rates=None):
     from reconciliation.plaza_mapping import invoice_pair, learn_plaza_pairs, pair_conflict
     from reconciliation.vehicle_rates import class_decisions
 
@@ -453,6 +454,8 @@ def reconcile(invoices, events, trips, gaps, run_id, window_minutes=30,
         strength = 0
         gps = False
         decision = {}
+        verified = {}
+        finding = None
         billed = money(inv.get("amount"))
         mapping = maps.get(invoice_pair(inv))
         nearby, distance = observations.get(i, ((), None))
@@ -489,20 +492,39 @@ def reconcile(invoices, events, trips, gaps, run_id, window_minutes=30,
             status, kind, reason, subtype = "Unmatched", "unmatched", "No unique assignment was established", "unverified"
 
         observed = event or candidate
-        assumed = not inv.get("invoice_payment_method")
+        method = (verified.get("billing_method") if verified.get("verified") else None) or inv.get("invoice_payment_method")
+        official = (official_rates.compare(inv, timestamp(inv.get("toll_timestamp")), billed, decision, bool(event), method)
+                    if official_rates else {})
+        if not finding and official.get("official_rate_status") in ("verified_match", "verified_difference"):
+            expected = official["official_rate"]
+            if billed == expected:
+                status, kind, reason_code, reason, subtype = (
+                    "Matched", "gps-rate" if gps else "rate", "official_rate_agrees", "Invoice agrees with the published agency rate", None)
+            elif billed > expected:
+                status, kind, reason_code, reason, subtype = (
+                    "Toll Overpaid", "overpaid", "official_rate_overcharge", "Invoice exceeds the published agency rate", "overcharge")
+            else:
+                status, kind, reason_code, reason, subtype = (
+                    "Unmatched", "unmatched", "official_rate_undercharge", "Invoice is below the published agency rate", "undercharge")
+        assumed = not method
         uncertain_plate = kind == "plate-overcharge" and (assumed or decision.get("class_source") == "default")
         disputable = status in MISMATCH_STATUSES and subtype != "unverified" and not uncertain_plate and kind != "unassigned"
         confidence = ("low" if subtype == "unverified" or kind == "no-gps" else "medium"
                       if uncertain_plate or (decision.get("class_source") == "default" and bool(event)) else "high")
         out.append({
+            "official_rate_status": None, "official_rate": None, "official_rate_delta": None,
+            "official_tag_rate": None, "official_plate_rate": None,
+            "official_rate_class": None, "official_rate_sources": None,
+            **official,
             "run_id": run_id, "record_id": inv["record_id"], "source_index": inv["source_index"],
             "transaction_id": inv["transaction_id"], "unit_id": inv["unit"], "tag_no": inv.get("tag_no"),
             "cost_center": inv.get("cost_center"),
             "agency": inv.get("agency"), "toll_timestamp": inv.get("toll_timestamp"), "posting_date": inv.get("posting_date"),
+            "toll_timezone": inv.get("toll_timezone"),
             "toll_entry_timestamp": inv.get("toll_entry_timestamp"), "invalid_entry_time": inv.get("invalid_entry_time", False),
             "billed_amount": billed, "calculated_amount": expected, "expected_rate": expected,
             "delta": delta(status, billed, expected), "status": status, "match_type": kind, "subtype": subtype,
-            "invoice_payment_method": inv.get("invoice_payment_method"), "billing_method_assumed": assumed,
+            "invoice_payment_method": method, "billing_method_assumed": assumed,
             "tag_rate": decision.get("tag_rate"), "plate_rate": decision.get("plate_rate"),
             "class_used": decision.get("class_used"), "class_source": decision.get("class_source"),
             "inferred_class": decision.get("inferred_class"), "class_vote_scope": decision.get("class_vote_scope"),

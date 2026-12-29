@@ -202,9 +202,9 @@ def fleet_axle_class(config: dict) -> str | None:
             axles = float(value)
         except (TypeError, ValueError, OverflowError):
             return None
-        return f"{int(axles)}AxlesTruck" if axles in (2, 3, 5) else None
+        return f"{int(axles)}AxlesTruck" if axles.is_integer() and 2 <= axles <= 9 else None
     kind = str(field(config, "vehicle_type", "type", "vehicle_class", "class") or "")
-    exact = re.fullmatch(r"([235])axles?truck", re.sub(r"[^a-z0-9]", "", kind.casefold()))
+    exact = re.fullmatch(r"([2-9])axles?truck", re.sub(r"[^a-z0-9]", "", kind.casefold()))
     return f"{exact[1]}AxlesTruck" if exact else None
 
 

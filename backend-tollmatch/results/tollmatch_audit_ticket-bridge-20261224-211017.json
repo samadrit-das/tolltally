@@ -86,6 +86,12 @@
     "passages_with_all_classes": 2119
   },
   "unique_passages": 3013,
+  "official_rate_statuses": {
+    "no_applicable_schedule": 1360,
+    "class_unverified": 743,
+    "passage_unverified": 871,
+    "not_applicable": 5
+  },
   "linked_passages": 1573,
   "unbilled_passages": 1440,
   "unbilled_reasons": {
@@ -171,7 +177,10 @@
         "billing_method_assumed": true,
         "billed_amount": "7.0",
         "expected_rate": "7",
-        "delta": "0.0"
+        "delta": "0.0",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "240263563640555",
@@ -193,7 +202,10 @@
         "billing_method_assumed": true,
         "billed_amount": "2.28",
         "expected_rate": "2.28",
-        "delta": "0.00"
+        "delta": "0.00",
+        "official_rate_status": "class_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.ntta.org/sites/default/files/2025-06/NTTAS_2025-2027_Toll%20Rate%20Tables.pdf"
       },
       {
         "transaction_id": "257067680071756",
@@ -215,7 +227,10 @@
         "billing_method_assumed": true,
         "billed_amount": "4.84",
         "expected_rate": "4.84",
-        "delta": "0.00"
+        "delta": "0.00",
+        "official_rate_status": "class_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.ntta.org/sites/default/files/2025-06/NTTAS_2025-2027_Toll%20Rate%20Tables.pdf"
       },
       {
         "transaction_id": "199487506662245",
@@ -237,7 +252,10 @@
         "billing_method_assumed": true,
         "billed_amount": "5.36",
         "expected_rate": "5.36",
-        "delta": "0.00"
+        "delta": "0.00",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "826454318374738",
@@ -259,7 +277,10 @@
         "billing_method_assumed": true,
         "billed_amount": "7.0",
         "expected_rate": "7",
-        "delta": "0.0"
+        "delta": "0.0",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "491635673793059",
@@ -281,7 +302,10 @@
         "billing_method_assumed": true,
         "billed_amount": "0.43",
         "expected_rate": "0.43",
-        "delta": "0.00"
+        "delta": "0.00",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "236868224210300",
@@ -303,7 +327,10 @@
         "billing_method_assumed": true,
         "billed_amount": "4.64",
         "expected_rate": "4.64",
-        "delta": "0.00"
+        "delta": "0.00",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "178703006598616",
@@ -325,7 +352,10 @@
         "billing_method_assumed": true,
         "billed_amount": "0.66",
         "expected_rate": "0.66",
-        "delta": "0.00"
+        "delta": "0.00",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "888645644573530",
@@ -347,7 +377,10 @@
         "billing_method_assumed": true,
         "billed_amount": "0.3",
         "expected_rate": "0.3",
-        "delta": "0.0"
+        "delta": "0.0",
+        "official_rate_status": "class_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.ncdot.gov/about-us/board-offices/boards/turnpike-authority/Documents/2024-11-21-operations-committee-meeting-presentation.pdf#page=39"
       },
       {
         "transaction_id": "334629978360289",
@@ -369,7 +402,10 @@
         "billing_method_assumed": true,
         "billed_amount": "7.6",
         "expected_rate": "7.6",
-        "delta": "0.0"
+        "delta": "0.0",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       }
     ],
     "unmatched": [
@@ -393,7 +429,10 @@
         "billing_method_assumed": true,
         "billed_amount": "10.2",
         "expected_rate": "11.36",
-        "delta": "-1.16"
+        "delta": "-1.16",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "233863063346590",
@@ -415,7 +454,10 @@
         "billing_method_assumed": true,
         "billed_amount": "5.4",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "169962504326266",
@@ -437,7 +479,10 @@
         "billing_method_assumed": true,
         "billed_amount": "0.41",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "passage_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.ksturnpike.com/uploads/reports-resources/Toll-Rate-Schedule-42924.pdf"
       },
       {
         "transaction_id": "252382271547197",
@@ -459,7 +504,10 @@
         "billing_method_assumed": true,
         "billed_amount": "6.54",
         "expected_rate": "8.96",
-        "delta": "-2.42"
+        "delta": "-2.42",
+        "official_rate_status": "class_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.txdot.gov/content/dam/docs/commission/2024/1031/11c4.pdf#page=19"
       },
       {
         "transaction_id": "205961499155302",
@@ -481,7 +529,10 @@
         "billing_method_assumed": true,
         "billed_amount": "4.83",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "passage_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.ksturnpike.com/uploads/reports-resources/Toll-Rate-Schedule-42924.pdf"
       },
       {
         "transaction_id": "292716347913902",
@@ -503,7 +554,10 @@
         "billing_method_assumed": true,
         "billed_amount": "7.16",
         "expected_rate": "4.65",
-        "delta": "2.51"
+        "delta": "2.51",
+        "official_rate_status": "class_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://files.paturnpike.com/production/docs/default-source/resources/tolls/toll-schedule-2025/pa-turnpike-toll-schedule-2025-ezpass.pdf#page=65 | https://files.paturnpike.com/production/docs/default-source/resources/tolls/toll-schedule-2025/pa-turnpike-toll-schedule-2025-tollbyplate.pdf#page=65"
       },
       {
         "transaction_id": "847272377377530",
@@ -525,7 +579,10 @@
         "billing_method_assumed": true,
         "billed_amount": "0.69",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "passage_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.ksturnpike.com/uploads/reports-resources/Toll-Rate-Schedule-42924.pdf"
       },
       {
         "transaction_id": "294378593473366",
@@ -547,7 +604,10 @@
         "billing_method_assumed": true,
         "billed_amount": "8.15",
         "expected_rate": "8.45",
-        "delta": "-0.30"
+        "delta": "-0.30",
+        "official_rate_status": "class_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://agency.illinoistollway.com/documents/d/guest/2025tollratetruck-multipage_1224"
       },
       {
         "transaction_id": "266939959775421",
@@ -569,7 +629,10 @@
         "billing_method_assumed": true,
         "billed_amount": "0.69",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "passage_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.ksturnpike.com/uploads/reports-resources/Toll-Rate-Schedule-42924.pdf"
       },
       {
         "transaction_id": "327025659324053",
@@ -591,7 +654,10 @@
         "billing_method_assumed": true,
         "billed_amount": "8.8",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       }
     ],
     "no-gps": [
@@ -615,7 +681,10 @@
         "billing_method_assumed": true,
         "billed_amount": "7.2",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "713303936446725",
@@ -637,7 +706,10 @@
         "billing_method_assumed": true,
         "billed_amount": "13.33",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "134161367309211",
@@ -659,7 +731,10 @@
         "billing_method_assumed": true,
         "billed_amount": "28.8",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "141402771565900",
@@ -681,7 +756,10 @@
         "billing_method_assumed": true,
         "billed_amount": "9.9",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "passage_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.ntta.org/sites/default/files/2025-06/NTTAS_2025-2027_Toll%20Rate%20Tables.pdf"
       },
       {
         "transaction_id": "329228798798454",
@@ -703,7 +781,10 @@
         "billing_method_assumed": true,
         "billed_amount": "1.54",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "310026950545801",
@@ -725,7 +806,10 @@
         "billing_method_assumed": true,
         "billed_amount": "7.2",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "273207026042597",
@@ -747,7 +831,10 @@
         "billing_method_assumed": true,
         "billed_amount": "13.2",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "235936765114814",
@@ -769,7 +856,10 @@
         "billing_method_assumed": true,
         "billed_amount": "8.4",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "558056850261001",
@@ -791,7 +881,10 @@
         "billing_method_assumed": true,
         "billed_amount": "1.54",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "772625691374826",
@@ -813,7 +906,10 @@
         "billing_method_assumed": true,
         "billed_amount": "9.24",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "passage_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.ntta.org/sites/default/files/2025-06/NTTAS_2025-2027_Toll%20Rate%20Tables.pdf"
       }
     ],
     "plate-overcharge": [
@@ -837,7 +933,10 @@
         "billing_method_assumed": true,
         "billed_amount": "3.6",
         "expected_rate": "3",
-        "delta": "0.6"
+        "delta": "0.6",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "107505532385041",
@@ -859,7 +958,10 @@
         "billing_method_assumed": true,
         "billed_amount": "0.88",
         "expected_rate": "0.44",
-        "delta": "0.44"
+        "delta": "0.44",
+        "official_rate_status": "class_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.ncdot.gov/about-us/board-offices/boards/turnpike-authority/Documents/2024-11-21-operations-committee-meeting-presentation.pdf#page=39"
       },
       {
         "transaction_id": "179047743157394",
@@ -881,7 +983,10 @@
         "billing_method_assumed": true,
         "billed_amount": "0.88",
         "expected_rate": "0.44",
-        "delta": "0.44"
+        "delta": "0.44",
+        "official_rate_status": "class_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.ncdot.gov/about-us/board-offices/boards/turnpike-authority/Documents/2024-11-21-operations-committee-meeting-presentation.pdf#page=39"
       },
       {
         "transaction_id": "329458973803022",
@@ -903,7 +1008,10 @@
         "billing_method_assumed": true,
         "billed_amount": "1.44",
         "expected_rate": "0.72",
-        "delta": "0.72"
+        "delta": "0.72",
+        "official_rate_status": "class_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.ncdot.gov/about-us/board-offices/boards/turnpike-authority/Documents/2024-11-21-operations-committee-meeting-presentation.pdf#page=39"
       },
       {
         "transaction_id": "537526045474605",
@@ -925,7 +1033,10 @@
         "billing_method_assumed": true,
         "billed_amount": "8.4",
         "expected_rate": "7",
-        "delta": "1.4"
+        "delta": "1.4",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "631881987008892",
@@ -947,7 +1058,10 @@
         "billing_method_assumed": true,
         "billed_amount": "1.2",
         "expected_rate": "0.6",
-        "delta": "0.6"
+        "delta": "0.6",
+        "official_rate_status": "class_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.ncdot.gov/about-us/board-offices/boards/turnpike-authority/Documents/2024-11-21-operations-committee-meeting-presentation.pdf#page=39"
       },
       {
         "transaction_id": "269016493490498",
@@ -969,7 +1083,10 @@
         "billing_method_assumed": true,
         "billed_amount": "3.6",
         "expected_rate": "3",
-        "delta": "0.6"
+        "delta": "0.6",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "187279164993118",
@@ -991,7 +1108,10 @@
         "billing_method_assumed": true,
         "billed_amount": "1.16",
         "expected_rate": "0.58",
-        "delta": "0.58"
+        "delta": "0.58",
+        "official_rate_status": "class_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.ncdot.gov/about-us/board-offices/boards/turnpike-authority/Documents/2024-11-21-operations-committee-meeting-presentation.pdf#page=39"
       },
       {
         "transaction_id": "153250174041741",
@@ -1013,7 +1133,10 @@
         "billing_method_assumed": true,
         "billed_amount": "8.4",
         "expected_rate": "7",
-        "delta": "1.4"
+        "delta": "1.4",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "113396120320534",
@@ -1035,7 +1158,10 @@
         "billing_method_assumed": true,
         "billed_amount": "1.16",
         "expected_rate": "0.58",
-        "delta": "0.58"
+        "delta": "0.58",
+        "official_rate_status": "class_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.ncdot.gov/about-us/board-offices/boards/turnpike-authority/Documents/2024-11-21-operations-committee-meeting-presentation.pdf#page=39"
       }
     ],
     "rate": [
@@ -1059,7 +1185,10 @@
         "billing_method_assumed": true,
         "billed_amount": "7.0",
         "expected_rate": "7",
-        "delta": "0.0"
+        "delta": "0.0",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "264733710563032",
@@ -1081,7 +1210,10 @@
         "billing_method_assumed": true,
         "billed_amount": "4.64",
         "expected_rate": "4.64",
-        "delta": "0.00"
+        "delta": "0.00",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "130465990330879",
@@ -1103,7 +1235,10 @@
         "billing_method_assumed": true,
         "billed_amount": "1.35",
         "expected_rate": "1.35",
-        "delta": "0.00"
+        "delta": "0.00",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "309602040005947",
@@ -1125,7 +1260,10 @@
         "billing_method_assumed": true,
         "billed_amount": "0.29",
         "expected_rate": "0.29",
-        "delta": "0.00"
+        "delta": "0.00",
+        "official_rate_status": "class_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.ncdot.gov/about-us/board-offices/boards/turnpike-authority/Documents/2024-11-21-operations-committee-meeting-presentation.pdf#page=39"
       },
       {
         "transaction_id": "248050739294716",
@@ -1147,7 +1285,10 @@
         "billing_method_assumed": true,
         "billed_amount": "3.08",
         "expected_rate": "3.08",
-        "delta": "0.00"
+        "delta": "0.00",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "186030400869563",
@@ -1169,7 +1310,10 @@
         "billing_method_assumed": true,
         "billed_amount": "1.35",
         "expected_rate": "1.35",
-        "delta": "0.00"
+        "delta": "0.00",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "131159442236769",
@@ -1191,7 +1335,10 @@
         "billing_method_assumed": true,
         "billed_amount": "7.0",
         "expected_rate": "7",
-        "delta": "0.0"
+        "delta": "0.0",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "126530246509369",
@@ -1213,7 +1360,10 @@
         "billing_method_assumed": true,
         "billed_amount": "3.08",
         "expected_rate": "3.08",
-        "delta": "0.00"
+        "delta": "0.00",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "328715625750000",
@@ -1235,7 +1385,10 @@
         "billing_method_assumed": true,
         "billed_amount": "10.56",
         "expected_rate": "10.56",
-        "delta": "0.00"
+        "delta": "0.00",
+        "official_rate_status": "class_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.ntta.org/sites/default/files/2025-06/NTTAS_2025-2027_Toll%20Rate%20Tables.pdf"
       },
       {
         "transaction_id": "910581147184884",
@@ -1257,7 +1410,10 @@
         "billing_method_assumed": true,
         "billed_amount": "7.0",
         "expected_rate": "7",
-        "delta": "0.0"
+        "delta": "0.0",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       }
     ],
     "refund": [
@@ -1281,7 +1437,10 @@
         "billing_method_assumed": true,
         "billed_amount": "-29.19",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "not_applicable",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "213580662792197",
@@ -1303,7 +1462,10 @@
         "billing_method_assumed": true,
         "billed_amount": "-29.19",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "not_applicable",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "197865663726312",
@@ -1325,7 +1487,10 @@
         "billing_method_assumed": true,
         "billed_amount": "-29.19",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "not_applicable",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "334727789153051",
@@ -1347,7 +1512,10 @@
         "billing_method_assumed": true,
         "billed_amount": "-29.19",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "not_applicable",
+        "official_rate": null,
+        "official_rate_sources": null
       },
       {
         "transaction_id": "241592681136062",
@@ -1369,7 +1537,10 @@
         "billing_method_assumed": true,
         "billed_amount": "-29.19",
         "expected_rate": null,
-        "delta": null
+        "delta": null,
+        "official_rate_status": "not_applicable",
+        "official_rate": null,
+        "official_rate_sources": null
       }
     ],
     "misread": [
@@ -1393,7 +1564,10 @@
         "billing_method_assumed": true,
         "billed_amount": "24.0",
         "expected_rate": null,
-        "delta": "24.0"
+        "delta": "24.0",
+        "official_rate_status": "passage_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.mdta.maryland.gov/TollRatesTables"
       },
       {
         "transaction_id": "129865981564145",
@@ -1415,7 +1589,10 @@
         "billing_method_assumed": true,
         "billed_amount": "24.0",
         "expected_rate": null,
-        "delta": "24.0"
+        "delta": "24.0",
+        "official_rate_status": "passage_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://www.mdta.maryland.gov/TollRatesTables"
       }
     ],
     "duplicate": [
@@ -1439,7 +1616,10 @@
         "billing_method_assumed": true,
         "billed_amount": "29.19",
         "expected_rate": "30.36",
-        "delta": "29.19"
+        "delta": "29.19",
+        "official_rate_status": "passage_unverified",
+        "official_rate": null,
+        "official_rate_sources": "https://files.paturnpike.com/production/docs/default-source/resources/tolls/toll-schedule-2025/pa-turnpike-toll-schedule-2025-ezpass.pdf#page=65 | https://files.paturnpike.com/production/docs/default-source/resources/tolls/toll-schedule-2025/pa-turnpike-toll-schedule-2025-tollbyplate.pdf#page=65"
       },
       {
         "transaction_id": "165532401789309",
@@ -1461,7 +1641,10 @@
         "billing_method_assumed": true,
         "billed_amount": "2.27",
         "expected_rate": "2.27",
-        "delta": "2.27"
+        "delta": "2.27",
+        "official_rate_status": "no_applicable_schedule",
+        "official_rate": null,
+        "official_rate_sources": null
       }
     ]
   },
@@ -1486,7 +1669,10 @@
       "billing_method_assumed": true,
       "billed_amount": "2.28",
       "expected_rate": "2.28",
-      "delta": "0.00"
+      "delta": "0.00",
+      "official_rate_status": "class_unverified",
+      "official_rate": null,
+      "official_rate_sources": "https://www.ntta.org/sites/default/files/2025-06/NTTAS_2025-2027_Toll%20Rate%20Tables.pdf"
     },
     {
       "transaction_id": "339188221122471",
@@ -1508,7 +1694,10 @@
       "billing_method_assumed": true,
       "billed_amount": "29.19",
       "expected_rate": "30.36",
-      "delta": "-1.17"
+      "delta": "-1.17",
+      "official_rate_status": "class_unverified",
+      "official_rate": null,
+      "official_rate_sources": "https://files.paturnpike.com/production/docs/default-source/resources/tolls/toll-schedule-2025/pa-turnpike-toll-schedule-2025-ezpass.pdf#page=65 | https://files.paturnpike.com/production/docs/default-source/resources/tolls/toll-schedule-2025/pa-turnpike-toll-schedule-2025-tollbyplate.pdf#page=65"
     },
     {
       "transaction_id": "198909306714010",
@@ -1530,7 +1719,10 @@
       "billing_method_assumed": true,
       "billed_amount": "10.28",
       "expected_rate": null,
-      "delta": null
+      "delta": null,
+      "official_rate_status": "no_applicable_schedule",
+      "official_rate": null,
+      "official_rate_sources": null
     },
     {
       "transaction_id": "304321201922010",
@@ -1552,7 +1744,10 @@
       "billing_method_assumed": true,
       "billed_amount": "46.74",
       "expected_rate": null,
-      "delta": null
+      "delta": null,
+      "official_rate_status": "no_applicable_schedule",
+      "official_rate": null,
+      "official_rate_sources": null
     },
     {
       "transaction_id": "248426292271335",
@@ -1574,7 +1769,10 @@
       "billing_method_assumed": true,
       "billed_amount": "27.81",
       "expected_rate": null,
-      "delta": null
+      "delta": null,
+      "official_rate_status": "no_applicable_schedule",
+      "official_rate": null,
+      "official_rate_sources": null
     },
     {
       "transaction_id": "421808839653666",
@@ -1596,7 +1794,10 @@
       "billing_method_assumed": true,
       "billed_amount": "29.19",
       "expected_rate": "30.36",
-      "delta": "29.19"
+      "delta": "29.19",
+      "official_rate_status": "passage_unverified",
+      "official_rate": null,
+      "official_rate_sources": "https://files.paturnpike.com/production/docs/default-source/resources/tolls/toll-schedule-2025/pa-turnpike-toll-schedule-2025-ezpass.pdf#page=65 | https://files.paturnpike.com/production/docs/default-source/resources/tolls/toll-schedule-2025/pa-turnpike-toll-schedule-2025-tollbyplate.pdf#page=65"
     }
   ]
 }

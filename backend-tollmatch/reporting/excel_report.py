@@ -20,6 +20,8 @@ RECONCILIATION_COLUMNS = [
     "subtype", "reason_code", "confidence", "disputable", "billing_method_assumed",
     "class_used", "class_source", "inferred_class", "class_vote_scope",
     "trip_class_votes", "unit_class_votes", "plaza_map_id", "plaza_map_unverified",
+    "official_rate_status", "official_rate_class", "official_tag_rate", "official_plate_rate",
+    "official_rate", "official_rate_delta", "official_rate_sources",
 ]
 
 def generate_csv(path, reconciliation):

@@ -1,5 +1,6 @@
 from collections import Counter, defaultdict
 from decimal import Decimal
+import re
 
 from reconciliation.status_classifier import AXLE_CLASSES, event_rates, money
 
@@ -29,7 +30,7 @@ def class_decisions(invoices, linked, alternative_rates):
     for row, (event, trip, _, _) in linked.items():
         source = trip.get("tollguru_type")
         available = dict(alternative_rates.get(event["event_id"], {}))
-        if source in AXLE_CLASSES:
+        if re.fullmatch(r"[2-9]AxlesTruck", source or ""):
             available.setdefault(source, event_rates(event))
         rates[row] = available
         vote = axle_vote(money(invoices[row].get("amount")), available)
@@ -48,7 +49,7 @@ def class_decisions(invoices, linked, alternative_rates):
         trip_class, unit_class = consensus(trip_votes, 2), consensus(unit_votes, 5)
         inferred = trip_class or unit_class
         fleet = trip.get("fleet_axle_class")
-        if fleet not in AXLE_CLASSES:
+        if not re.fullmatch(r"[2-9]AxlesTruck", fleet or ""):
             fleet = None
         chosen = fleet or inferred or "5AxlesTruck"
         rate = rates[row].get(chosen, (None, None))
@@ -67,4 +68,4 @@ def higher_class_rate(amount, decision):
         return False
     alternatives = [kind for kind, rates in decision["rates_by_class"].items()
                     if kind != chosen and amount in rates]
-    return bool(alternatives) and all(AXLE_CLASSES.index(kind) > AXLE_CLASSES.index(chosen) for kind in alternatives)
+    return bool(alternatives) and all(int(kind[0]) > int(chosen[0]) for kind in alternatives)

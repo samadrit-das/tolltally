@@ -411,6 +411,13 @@ async fn export(
         "unit_class_votes",
         "plaza_map_id",
         "plaza_map_unverified",
+        "official_rate_status",
+        "official_rate_class",
+        "official_tag_rate",
+        "official_plate_rate",
+        "official_rate",
+        "official_rate_delta",
+        "official_rate_sources",
     ];
     let mut filter = filters.invoice_filter(&id)?;
     filters.add_search(&mut filter, INVOICE_SEARCH_FIELDS)?;
@@ -636,6 +643,35 @@ fn coordinate(doc: &Document, field: &str) -> Option<f64> {
         .filter(|value| value.is_finite())
 }
 
+fn add_invoice_toll_locations(invoices: &mut [Document], events: &[Document]) {
+    let locations: HashMap<_, _> = events
+        .iter()
+        .filter_map(|event| {
+            let id = event.get_str("event_id").ok()?;
+            let raw = event.get_document("raw").ok()?;
+            let mainline = (event.get_bool("distance_based") != Ok(true)).then_some(raw);
+            [raw.get_document("end").ok(), raw.get_document("exit").ok(), mainline]
+                .into_iter()
+                .flatten()
+                .find_map(|location| {
+                    let lat = coordinate(location, "lat")?;
+                    let lng = coordinate(location, "lng")?;
+                    (lat.abs() <= 90.0 && lng.abs() <= 180.0 && (lat != 0.0 || lng != 0.0))
+                        .then_some((id, (lat, lng)))
+                })
+        })
+        .collect();
+    for invoice in invoices {
+        if let Some(&(lat, lng)) = invoice
+            .get_str("matched_toll_event_id")
+            .ok()
+            .and_then(|id| locations.get(id))
+        {
+            invoice.insert("matched_toll_location", doc! {"lat":lat,"lng":lng});
+        }
+    }
+}
+
 async fn trip(
     State(db): State<Database>,
     Path((id, trip_id)): Path<(String, String)>,
@@ -666,9 +702,11 @@ async fn trip(
         doc! {"source_index":1,"_id":1},
     );
     let gps = trip_trace(&db, &trip, &run, &id, unit);
-    let (events, gaps, invoices, gps) = tokio::try_join!(events, gaps, invoices, gps)?;
+    let (events, gaps, mut invoices, gps) = tokio::try_join!(events, gaps, invoices, gps)?;
+    add_invoice_toll_locations(&mut invoices, &events);
+    let as_json = |rows: Vec<Document>| rows.into_iter().map(json_doc).collect::<Vec<_>>();
     Ok(Json(
-        json!({"trip":json_doc(trip),"events":events,"gaps":gaps,"invoices":invoices,"gps":gps}),
+        json!({"trip":json_doc(trip),"events":as_json(events),"gaps":as_json(gaps),"invoices":as_json(invoices),"gps":gps}),
     ))
 }
 
@@ -677,8 +715,8 @@ async fn trip_documents(
     name: &str,
     filter: Document,
     sort: Document,
-) -> Result<Vec<Value>, Error> {
-    let rows: Vec<Document> = db
+) -> Result<Vec<Document>, Error> {
+    db
         .collection::<Document>(name)
         .find(filter)
         .sort(sort)
@@ -686,8 +724,7 @@ async fn trip_documents(
         .map_err(internal)?
         .try_collect()
         .await
-        .map_err(internal)?;
-    Ok(rows.into_iter().map(json_doc).collect())
+        .map_err(internal)
 }
 
 async fn trip_trace(
@@ -849,6 +886,20 @@ fn trace_point(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invoice_toll_location_uses_ticket_exit() {
+        let mut invoices = [doc! {"matched_toll_event_id":"ticket"}, doc! {"matched_toll_event_id":"missing-exit"}];
+        let events = [
+            doc! {"event_id":"ticket","distance_based":true,"raw":{
+                "entry":{"lat":41.0,"lng":-87.0},"exit":{"lat":41.1,"lng":-85.0}
+            }},
+            doc! {"event_id":"missing-exit","distance_based":true,"raw":{"entry":{"lat":41.0,"lng":-87.0}}},
+        ];
+        add_invoice_toll_locations(&mut invoices, &events);
+        assert_eq!(invoices[0].get_document("matched_toll_location").unwrap(), &doc! {"lat":41.1,"lng":-85.0});
+        assert!(!invoices[1].contains_key("matched_toll_location"));
+    }
 
     #[test]
     fn trip_trace_accepts_legacy_gps_fields_and_keeps_points_within_trip() {

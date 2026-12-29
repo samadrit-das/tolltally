@@ -380,9 +380,9 @@ class Store:
         return result
 
     @staticmethod
-    def iter_invoice_batches(client,invoice_db,invoice_collection,batch_size=2000):
+    def iter_invoice_batches(client,invoice_db,invoice_collection,batch_size=2000,query=None):
         """Stream invoice documents from MongoDB in cursor batches sorted by indexed _id."""
-        cursor=client[invoice_db][invoice_collection].find({}).sort("_id",1).batch_size(max(1,int(batch_size)))
+        cursor=client[invoice_db][invoice_collection].find(query or {}).sort("_id",1).batch_size(max(1,int(batch_size)))
         batch=[]
         try:
             for doc in cursor:

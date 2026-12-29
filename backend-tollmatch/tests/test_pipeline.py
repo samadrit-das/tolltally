@@ -59,6 +59,10 @@ class PipelineTests(unittest.TestCase):
             "2025-11-11T04:15:27+00:00", "2025-10-10T02:15:27+00:00",
             "2025-10-10T03:15:27+00:00", "2025-10-10T02:15:27+00:00", None,
         ])
+        self.assertEqual([row["toll_timezone"] for row in parsed], [
+            "America/Chicago", "America/New_York", "America/Chicago", "America/Chicago",
+            "America/Chicago", "America/Indiana/Indianapolis", None,
+        ])
         reparsed, _ = load_invoice_records(parsed[:1], QualityLog("run"), timezones=rules)
         self.assertEqual(reparsed[0]["toll_timestamp"], parsed[0]["toll_timestamp"])
 

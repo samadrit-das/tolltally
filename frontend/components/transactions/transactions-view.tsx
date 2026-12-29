@@ -13,7 +13,8 @@ import { useDateRange } from '@/hooks/use-date-range';
 import { useFleetSummary, useToll, useTolls, useTollSummary, useVehicleConfig } from '@/hooks/use-tolltally';
 import { downloadBlob } from '@/lib/download';
 import { getErrorMessage } from '@/lib/errors';
-import { formatCurrency, formatDateTime, formatInteger } from '@/lib/format';
+import { formatCurrency, formatInteger } from '@/lib/format';
+import { formatTollTransactionTime } from '@/lib/toll-time';
 import { api, isHttpMode } from '@/services/api';
 import type { SortDirection, TollFilters, TollSortKey, TollType } from '@/types';
 import { TransactionDetailSheet } from './transaction-detail-sheet';
@@ -196,7 +197,7 @@ export function TransactionsView() {
                       <TableHead>Facility</TableHead>
                       <TableHead>Road</TableHead>
                       <TableHead>Vehicle</TableHead>
-                      <SortableHead label="Time" active={sortBy === 'timestamp'} direction={sortDir} onSort={() => toggleSort('timestamp')} />
+                      <SortableHead label="Local toll time" active={sortBy === 'timestamp'} direction={sortDir} onSort={() => toggleSort('timestamp')} />
                       {!isHttpMode && <TableHead>Detection</TableHead>}
                       <TableHead>Type</TableHead>
                       <TableHead>Status</TableHead>
@@ -219,7 +220,7 @@ export function TransactionsView() {
                         </TableCell>
                         <TableCell>{toll.road}</TableCell>
                         <TableCell>{vehicleNames.get(toll.vehicleId) ?? toll.vehicleId}</TableCell>
-                        <TableCell className="whitespace-nowrap">{formatDateTime(toll.timestamp)}</TableCell>
+                        <TableCell className="whitespace-nowrap">{formatTollTransactionTime(toll)}</TableCell>
                         {!isHttpMode && <TableCell>{toll.detection ?? '—'}</TableCell>}
                         <TableCell>{TOLL_TYPE_LABEL[toll.tollType]}</TableCell>
                         <TableCell>

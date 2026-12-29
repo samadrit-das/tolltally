@@ -6,7 +6,8 @@ import { DataState } from '@/components/shared/data-state';
 import { isHttpMode } from '@/services/api';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
-import { formatCurrency, formatDateTime } from '@/lib/format';
+import { formatCurrency } from '@/lib/format';
+import { formatTollDateTime, formatTollTransactionTime, locationTimeZone } from '@/lib/toll-time';
 import type { TollRates, TollTransaction } from '@/types';
 import { TOLL_TYPE_LABEL } from './transactions-view';
 
@@ -44,7 +45,7 @@ export function TransactionDetailSheet({ open, toll, error, onRetry, vehicleName
             <SheetHeader>
               <SheetTitle>{toll.facilityName}</SheetTitle>
               <SheetDescription>
-                {toll.road} · {formatDateTime(toll.timestamp)}
+                {toll.road} · {formatTollTransactionTime(toll)}
               </SheetDescription>
             </SheetHeader>
 
@@ -56,8 +57,8 @@ export function TransactionDetailSheet({ open, toll, error, onRetry, vehicleName
                 {isHttpMode ? <Detail label="Charge basis" value={toll.chargeBasis ?? "—"} /> : <Detail label="Detection" value={toll.detection} />}
                 <Detail label="Toll type" value={TOLL_TYPE_LABEL[toll.tollType]} />
                 <Detail label="Entry → exit" value={`${toll.entryName} → ${toll.exitName}`} />
-                {toll.entryTime && <Detail label="Entry time" value={formatDateTime(toll.entryTime)} />}
-                {toll.exitTime && <Detail label="Exit time" value={formatDateTime(toll.exitTime)} />}
+                {toll.entryTime && <Detail label="Local entry time" value={formatTollDateTime(toll.entryTime, locationTimeZone(toll.entryLocation))} />}
+                {toll.exitTime && <Detail label="Local exit time" value={formatTollDateTime(toll.exitTime, locationTimeZone(toll.exitLocation))} />}
               </dl>
 
               {!isHttpMode && <section aria-labelledby="rates-heading" className="space-y-2">

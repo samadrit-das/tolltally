@@ -1,4 +1,4 @@
-use super::{add_invoice_trip_context, database, invoice_sort, json_doc, json_value, run, sums, Filters, EVENTS, INVOICES, INVOICE_SEARCH_FIELDS, MISMATCHES};
+use super::{add_invoice_toll_locations, add_invoice_trip_context, database, invoice_sort, json_doc, json_value, run, sums, Filters, EVENTS, INVOICES, INVOICE_SEARCH_FIELDS, MISMATCHES};
 use crate::{
     api::{bad, Error},
     dashboard::aggregate,
@@ -262,6 +262,15 @@ pub(super) async fn invoice_page(
         .unwrap_or_default();
     let mut items: Vec<_> = row.get_array("items").into_iter().flatten()
         .filter_map(Bson::as_document).cloned().collect();
+    let event_ids: Vec<_> = items.iter().filter_map(|invoice| invoice.get_str("matched_toll_event_id").ok())
+        .filter(|id| !id.is_empty()).collect();
+    if !event_ids.is_empty() {
+        let events = aggregate(db, EVENTS, vec![
+            doc! {"$match":{"run_id":id,"event_id":{"$in":event_ids}}},
+            doc! {"$project":{"_id":0,"event_id":1,"distance_based":1,"raw":1}},
+        ]).await?;
+        add_invoice_toll_locations(&mut items, &events);
+    }
     add_invoice_trip_context(db, id, &mut items).await?;
     Ok(Json(
         json!({"items":items.into_iter().map(json_doc).collect::<Vec<_>>(),"total":first(&row,"count")["total"].as_u64().unwrap_or(0),

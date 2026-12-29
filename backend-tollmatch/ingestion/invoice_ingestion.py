@@ -24,6 +24,13 @@ def load_invoice_timezones(path):
         "reinterpret_utc": rules.get("reinterpret_utc") is True,
     }
 
+def invoice_timezone(agency, plaza, rules):
+    if not rules:
+        return None
+    agency_key = str(agency or "").strip().casefold()
+    plaza_key = str(plaza or "").strip().casefold()
+    return rules["plazas"].get(agency_key, {}).get(plaza_key) or rules["agencies"].get(agency_key) or rules["default"]
+
 def invoice_timestamp(value, agency, plaza, rules, *, require_timezone=False):
     if not value:
         return None
@@ -35,9 +42,7 @@ def invoice_timestamp(value, agency, plaza, rules, *, require_timezone=False):
     if pd.isna(stamp):
         return None
     if rules and (stamp.tzinfo is None or (rules["reinterpret_utc"] and stamp.utcoffset().total_seconds() == 0)):
-        agency_key = str(agency or "").strip().casefold()
-        plaza_key = str(plaza or "").strip().casefold()
-        zone = rules["plazas"].get(agency_key, {}).get(plaza_key) or rules["agencies"].get(agency_key) or rules["default"]
+        zone = invoice_timezone(agency, plaza, rules)
         if zone is None:
             raise ValueError(f"No invoice timezone configured for agency {agency!r}, plaza {plaza!r}")
         stamp = stamp.tz_localize(None).tz_localize(zone, ambiguous="raise", nonexistent="raise")
@@ -96,10 +101,11 @@ def load_invoice_records(rows,quality,headers=None,index_offset=0,timezones=None
             clock=val(raw,"exit_time") or val(raw,"entry_time")
             tollraw = with_invoice_date(clock, toll_date)
         postraw = val(raw, "post_date", "posting_date")
+        toll_plaza = exit_plaza if exit_plaza not in (None, "", "-") else entry_plaza
+        toll_zone = invoice_timezone(agency, toll_plaza, timezones)
         toll_error = None
         try:
-            toll = invoice_timestamp(tollraw, agency, exit_plaza if exit_plaza not in (None, "", "-") else entry_plaza,
-                                     timezones, require_timezone=True)
+            toll = invoice_timestamp(tollraw, agency, toll_plaza, timezones, require_timezone=True)
         except Exception as exc:
             toll = None
             toll_error = str(exc)
@@ -130,6 +136,7 @@ def load_invoice_records(rows,quality,headers=None,index_offset=0,timezones=None
                "source_mongo_id":str(source_mongo_id) if source_mongo_id is not None else None,
                "unit": unit, "tag_no": tag, "cost_center": identifier(cost_center),
                "agency": agency, "toll_timestamp": toll, "posting_date": posting,
+               "toll_timezone": toll_zone.key if toll_zone else identifier(val(raw, "toll_timezone")),
                "source_toll_timestamp": source_time or (str(tollraw) if tollraw else None),
                "amount": amount, "entry_plaza": entry_plaza, "exit_plaza": exit_plaza,
                "toll_entry_timestamp": entry_stamp,
