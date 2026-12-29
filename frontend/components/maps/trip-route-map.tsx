@@ -1,17 +1,18 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
-import { formatCurrency } from '@/lib/format';
+import { formatCurrency, formatDateTime } from '@/lib/format';
 import type { Map as LeafletMap } from 'leaflet';
 import type { GpsGap, GpsPoint, TollTransaction } from '@/types';
 
 interface TripRouteMapProps {
   route: GpsPoint[];
   gaps: (GpsGap & { possibleMissedToll?: boolean })[];
-  tolls: Pick<TollTransaction, 'lat' | 'lng' | 'facilityName' | 'calculatedToll' | 'currency'>[];
+  tolls: (Pick<TollTransaction, 'lat' | 'lng' | 'facilityName' | 'calculatedToll' | 'currency'> & { highlighted?: boolean })[];
+  focusPoint?: GpsPoint;
 }
 
-export function TripRouteMap({ route, gaps, tolls }: TripRouteMapProps) {
+export function TripRouteMap({ route, gaps, tolls, focusPoint }: TripRouteMapProps) {
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -30,16 +31,18 @@ export function TripRouteMap({ route, gaps, tolls }: TripRouteMapProps) {
       const bounds = L.latLngBounds([]);
       // Split the trace at GPS gaps so the dashed gap segments are drawn, not interpolated as solid road.
       let segment: [number, number][] = [];
-      const flush = (dashed: boolean) => {
+      const flush = () => {
         if (segment.length > 1) {
-          L.polyline(segment, { color: '#4f78c8', weight: 4, opacity: 0.85, dashArray: dashed ? '2 8' : undefined }).addTo(map!);
+          L.polyline(segment, { color: '#4f78c8', weight: 4, opacity: 0.85 }).addTo(map!);
+        } else if (segment.length === 1) {
+          L.circleMarker(segment[0], { radius: 3, color: '#4f78c8', fillOpacity: 1 }).addTo(map!);
         }
         segment = [];
       };
 
       for (const point of route) {
         if (point.afterGap) {
-          flush(false);
+          flush();
           const last = gaps.find((gap) => gap.endTime === point.timestamp);
           if (last) {
             L.polyline(
@@ -54,7 +57,7 @@ export function TripRouteMap({ route, gaps, tolls }: TripRouteMapProps) {
         segment.push([point.lat, point.lng]);
         bounds.extend([point.lat, point.lng]);
       }
-      flush(false);
+      flush();
 
       const first = route[0];
       const last = route[route.length - 1];
@@ -69,7 +72,7 @@ export function TripRouteMap({ route, gaps, tolls }: TripRouteMapProps) {
         if (toll.lat === null || toll.lng === null) continue;
         const tooltip = document.createElement('span');
         tooltip.textContent = `${toll.facilityName} · ${formatCurrency(toll.calculatedToll, toll.currency)}`;
-        L.circleMarker([toll.lat, toll.lng], { radius: 6, color: '#8a4410', fillColor: '#ef9d62', fillOpacity: 1 })
+        L.circleMarker([toll.lat, toll.lng], { radius: toll.highlighted ? 9 : 6, color: '#8a4410', fillColor: '#ef9d62', fillOpacity: 1, weight: toll.highlighted ? 4 : 2 })
           .bindTooltip(tooltip)
           .addTo(map);
         bounds.extend([toll.lat, toll.lng]);
@@ -80,6 +83,12 @@ export function TripRouteMap({ route, gaps, tolls }: TripRouteMapProps) {
           .bindTooltip('GPS gap near a toll plaza')
           .addTo(map);
         bounds.extend([gap.to.lat, gap.to.lng]);
+      }
+
+      if (focusPoint) {
+        L.circleMarker([focusPoint.lat, focusPoint.lng], { radius: 6, color: '#6e359c', fillColor: '#b894d8', fillOpacity: 1 })
+          .bindTooltip(`GPS near invoice time · ${formatDateTime(focusPoint.timestamp)}`)
+          .addTo(map);
       }
 
       map.fitBounds(bounds, { padding: [28, 28], maxZoom: 16 });
@@ -101,7 +110,7 @@ export function TripRouteMap({ route, gaps, tolls }: TripRouteMapProps) {
       cancelled = true;
       map?.remove();
     };
-  }, [route, gaps, tolls]);
+  }, [route, gaps, tolls, focusPoint]);
 
   return (
     <div

@@ -73,6 +73,11 @@ def load_invoice_records(rows,quality,headers=None,index_offset=0,timezones=None
         tx = val(raw, "transaction_id", "transactionid", "trans_id", "transid", "txn_id")
         unit, tag = val(raw, "unit", "unit_id", "vehicle_id", "vehicleid"), val(raw, "tag_no", "tagno", "tag_number", "tag", "tag/plate_id")
         unit, tag = identifier(unit), identifier(tag)
+        cost_center_fields = ("cost_center", "cost_center_id", "costcenter", "costcenterid")
+        cost_center = val(raw, *cost_center_fields)
+        if cost_center is None:
+            cost_center = next((source_fields[field] for field in cost_center_fields
+                                if source_fields.get(field) not in (None, "")), None)
         agency = val(raw, "agency")
         entry_plaza = identifier(val(raw, "entry_plaza", "toll_loc_name_start", "entry"))
         exit_plaza = identifier(val(raw, "exit_plaza", "toll_loc_name_end", "exit"))
@@ -123,7 +128,7 @@ def load_invoice_records(rows,quality,headers=None,index_offset=0,timezones=None
         rid = hashlib.sha256(f"{i}|{json.dumps(raw, sort_keys=True,default=str)}".encode()).hexdigest()
         row = {"record_id": rid, "source_index": i, "transaction_id": identifier(tx),
                "source_mongo_id":str(source_mongo_id) if source_mongo_id is not None else None,
-               "unit": unit, "tag_no": tag,
+               "unit": unit, "tag_no": tag, "cost_center": identifier(cost_center),
                "agency": agency, "toll_timestamp": toll, "posting_date": posting,
                "source_toll_timestamp": source_time or (str(tollraw) if tollraw else None),
                "amount": amount, "entry_plaza": entry_plaza, "exit_plaza": exit_plaza,

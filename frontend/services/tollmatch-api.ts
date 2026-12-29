@@ -72,13 +72,20 @@ type ComparisonTotals = {
   refunds: Amount;
 };
 
+export function tollsOverpaid(totals: Pick<ComparisonTotals, 'billed' | 'expected' | 'priced_count'> | null) {
+  if (!totals?.priced_count || totals.billed == null || totals.expected == null) return null;
+  return Number(totals.billed) - Number(totals.expected);
+}
+
 export interface Insights {
-  totals: ComparisonTotals | null;
+  totals: (ComparisonTotals & { above_expected_count?: number }) | null;
   vehicle_count: number;
   matched_count: number;
   linked_count: number;
-  types: { type: MatchType; count: number }[];
-  trend: (Pick<ComparisonTotals, 'billed' | 'expected' | 'priced_count'> & { date: string })[];
+  types: { type: MatchType; count: number; billed?: Amount }[];
+  trend: (Pick<ComparisonTotals, 'billed' | 'expected' | 'priced_count'> & { date: string; billed_total?: Amount })[];
+  cost_centers?: { total: Amount; named_count: number; items: { name: string; amount: Amount }[] } | null;
+  top_units?: { unit_id: string; billed: Amount; mismatch_amount: Amount }[];
 }
 
 export interface UnitMatchGroup extends ComparisonTotals {
@@ -156,6 +163,8 @@ export interface TollEvent {
     tollAgencyAbbr?: string[];
     start?: { lat?: number; lng?: number; name?: string };
     end?: { lat?: number; lng?: number; name?: string };
+    entry?: { lat?: number; lng?: number; name?: string };
+    exit?: { lat?: number; lng?: number; name?: string };
   };
 }
 

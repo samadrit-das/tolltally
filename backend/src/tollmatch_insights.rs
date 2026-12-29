@@ -1,4 +1,4 @@
-use super::{add_invoice_trip_context, database, invoice_sort, json_doc, json_value, run, Filters, EVENTS, INVOICES, MISMATCHES};
+use super::{add_invoice_trip_context, database, invoice_sort, json_doc, json_value, run, sums, Filters, EVENTS, INVOICES, INVOICE_SEARCH_FIELDS, MISMATCHES};
 use crate::{
     api::{bad, Error},
     dashboard::aggregate,
@@ -73,7 +73,8 @@ fn comparison() -> [Document; 2] {
     branches.push(doc! {"case":{"$eq":["$status","Matched"]},"then":"rate"});
     [
         doc! {"$set":{
-            "_billed":amount("$billed_amount"),"_expected":amount("$calculated_amount"),
+            "_billed":amount("$billed_amount"),
+            "_expected":{"$ifNull":[amount("$calculated_amount"),amount("$expected_rate")]},
             "_recorded_type":normalized("$match_type"),
         }},
         doc! {"$set":{
@@ -117,6 +118,7 @@ fn totals(key: Bson) -> Document {
         "billed":{"$sum":"$_billed"}, "expected":{"$sum":"$_expected"},
         "comparable_billed":{"$sum":{"$cond":[{"$ne":["$_expected",null]},"$_billed",0]}},
         "priced_count":{"$sum":{"$cond":[{"$ne":["$_expected",null]},1,0]}},
+        "above_expected_count":{"$sum":{"$cond":[{"$gt":["$_difference",0]},1,0]}},
         "overpaid":{"$sum":{"$cond":[{"$and":[{"$gt":["$_difference",0]},{"$ne":["$_type","refund"]}]},"$_difference",0]}},
         "refunds":{"$sum":{"$cond":[{"$and":[{"$eq":["$_type","refund"]},{"$lt":["$_billed",0]}]},{"$abs":"$_billed"},0]}},
     }}
@@ -147,19 +149,39 @@ pub(super) async fn overview(
     let mut stages = vec![
         doc! {"$match":filters.invoice_filter(&id)?},
         doc! {"$project":{
-            "unit_id":1,"toll_timestamp":1,"billed_amount":1,"calculated_amount":1,"status":1,
-            "match_type":1,"matched_toll_event_id":1,"matched_plaza":1,"entry_plaza":1,"exit_plaza":1,
+            "unit_id":1,"toll_timestamp":1,"billed_amount":1,"calculated_amount":1,"expected_rate":1,"status":1,
+            "match_type":1,"matched_toll_event_id":1,"delta":1,"cost_center":1,
         }},
     ];
     stages.extend(comparison());
     stages.push(doc! {"$facet":{
         "totals":[totals(Bson::Null)],
         "vehicles":[{"$match":{"unit_id":{"$type":"string","$ne":""}}},{"$group":{"_id":"$unit_id"}},{"$count":"count"}],
-        "types":[{"$group":{"_id":"$_type","count":{"$sum":1}}},
-            {"$project":{"_id":0,"type":"$_id","count":1}}],
+        "types":[{"$group":{"_id":"$_type","count":{"$sum":1},"billed":{"$sum":"$_billed"}}},
+            {"$project":{"_id":0,"type":"$_id","count":1,"billed":1}}],
         "trend":[{"$match":{"toll_timestamp":{"$type":"date"}}},
             totals(doc! {"$dateToString":{"format":"%Y-%m-%d","date":"$toll_timestamp","timezone":"UTC"}}.into()),
-            {"$sort":{"_id":1}},{"$project":{"_id":0,"date":"$_id","billed":"$comparable_billed","expected":1,"priced_count":1}}],
+            {"$sort":{"_id":1}},{"$project":{"_id":0,"date":"$_id","billed":"$comparable_billed","billed_total":"$billed","expected":1,"priced_count":1}}],
+        "cost_centers":[
+            {"$set":{"center":{"$trim":{"input":{"$convert":{"input":"$cost_center","to":"string","onError":"","onNull":""}}}}}},
+            totals(Bson::String("$center".into())),
+            {"$match":{"priced_count":{"$gt":0}}},
+            {"$project":{"_id":0,"name":"$_id","amount":{"$subtract":["$billed","$expected"]}}},
+            {"$match":{"amount":{"$gt":0}}},
+            {"$sort":{"amount":-1,"name":1}},
+            {"$group":{"_id":null,"total":{"$sum":"$amount"},
+                "named_count":{"$sum":{"$cond":[{"$ne":["$name",""]},1,0]}},
+                "items":{"$firstN":{"input":"$$ROOT","n":8}}}},
+        ],
+        "top_units":[
+            {"$match":{"unit_id":{"$type":"string","$ne":""}}},
+            {"$set":{"billed_amount":"$_billed","delta":amount("$delta")}},
+            sums(Bson::String("$unit_id".into())),
+            {"$match":{"mismatch_count":{"$gt":0}}},
+            {"$sort":{"mismatch_amount":-1,"billed":-1,"_id":1}},
+            {"$limit":10},
+            {"$project":{"_id":0,"unit_id":"$_id","billed":1,"mismatch_amount":1}},
+        ],
         "matches":[{"$group":{"_id":null,
             "count":{"$sum":{"$cond":[{"$in":["$_type",["gps-rate","rate"]]},1,0]}},
             "linked":{"$sum":{"$cond":[{"$ne":[{"$ifNull":["$matched_toll_event_id",""]},""]},1,0]}}
@@ -174,6 +196,7 @@ pub(super) async fn overview(
         "matched_count":first(&row,"matches")["count"].as_u64().unwrap_or(0),
         "linked_count":first(&row,"matches")["linked"].as_u64().unwrap_or(0),
         "types":list(&row,"types"), "trend":list(&row,"trend"),
+        "cost_centers":first(&row,"cost_centers"), "top_units":list(&row,"top_units"),
     })))
 }
 
@@ -185,18 +208,9 @@ pub(super) async fn units_by_type(
     let db = database(&state);
     run(&db, &id).await?;
     let (page, limit, skip) = filters.pagination();
-    let mut stages = vec![doc! {"$match":filters.invoice_filter(&id)?}];
-    if let Some(search) = filters
-        .search
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        if search.len() > 128 {
-            return Err(bad("Unit search is too long"));
-        }
-        stages.push(doc! {"$match":{"$expr":{"$gte":[{"$indexOfCP":[normalized("$unit_id"),{"$literal":search.to_lowercase()}]},0]}}});
-    }
+    let mut filter = filters.invoice_filter(&id)?;
+    filters.add_search(&mut filter, &["unit_id"])?;
+    let mut stages = vec![doc! {"$match":filter}];
     append_match_type_filter(&mut stages, &filters)?;
     stages.extend([
         totals(doc! {"type":"$_type","unit":{"$ifNull":["$unit_id",null]}}.into()),
@@ -229,7 +243,9 @@ pub(super) async fn invoice_page(
     mismatches_only: bool,
 ) -> Result<Json<Value>, Error> {
     let (page, limit, skip) = filters.pagination();
-    let mut stages = vec![doc! {"$match":filters.invoice_filter(id)?}];
+    let mut filter = filters.invoice_filter(id)?;
+    filters.add_search(&mut filter, INVOICE_SEARCH_FIELDS)?;
+    let mut stages = vec![doc! {"$match":filter}];
     if mismatches_only {
         stages.push(doc! {"$match":{"status":{"$in":MISMATCHES.to_vec()}}});
     }

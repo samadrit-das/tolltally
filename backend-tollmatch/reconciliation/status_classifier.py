@@ -497,6 +497,7 @@ def reconcile(invoices, events, trips, gaps, run_id, window_minutes=30,
         out.append({
             "run_id": run_id, "record_id": inv["record_id"], "source_index": inv["source_index"],
             "transaction_id": inv["transaction_id"], "unit_id": inv["unit"], "tag_no": inv.get("tag_no"),
+            "cost_center": inv.get("cost_center"),
             "agency": inv.get("agency"), "toll_timestamp": inv.get("toll_timestamp"), "posting_date": inv.get("posting_date"),
             "toll_entry_timestamp": inv.get("toll_entry_timestamp"), "invalid_entry_time": inv.get("invalid_entry_time", False),
             "billed_amount": billed, "calculated_amount": expected, "expected_rate": expected,

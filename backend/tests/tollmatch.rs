@@ -133,7 +133,36 @@ async fn live_dashboard_matches_filtered_reconciliation_csv() {
 
     let insights = get_json("insights", &filter).await;
     assert_eq!(insights["totals"]["invoice_count"], expected);
-    for category in insights["types"].as_array().unwrap() {
+    let categories = insights["types"].as_array().unwrap();
+    let billed_by_type: i64 = categories.iter().map(|row| {
+        row["billed"].as_str().map(cents).unwrap_or_else(|| row["billed"].as_i64().unwrap() * 100)
+    }).sum();
+    assert_eq!(billed_by_type, csv_rows.iter().map(|row| cents(&row[billed])).sum::<i64>());
+
+    let first_transaction = get_json("reconciliation", &format!("{filter}&limit=1")).await["items"][0]["transaction_id"]
+        .as_str().unwrap().to_owned();
+    let searched = get("reconciliation", &filter).query(&[("search", &first_transaction)])
+        .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+    assert!(searched["items"].as_array().unwrap().iter().any(|row| row["transaction_id"] == first_transaction));
+    let literal_search = get("reconciliation", &filter).query(&[("search", ".*")])
+        .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+    assert_eq!(literal_search["total"], 0);
+    let calculated = headers.iter().position(|name| name == "calculated_amount").unwrap();
+    let reference = headers.iter().position(|name| name == "expected_rate").unwrap();
+    let prices: Vec<_> = csv_rows.iter().filter_map(|row| {
+        [&row[calculated], &row[reference]].into_iter().find(|value| !value.is_empty())
+            .map(cents)
+    }).collect();
+    assert_eq!(insights["totals"]["priced_count"], prices.len());
+    let expected_amount = &insights["totals"]["expected"];
+    assert_eq!(expected_amount.as_str().map(cents).or(expected_amount.as_i64().map(|n| n * 100)),
+        Some(prices.iter().sum()));
+    let top_units = insights["top_units"].as_array().unwrap();
+    assert!(top_units.len() <= 10);
+    let mismatch = |row: &Value| row["mismatch_amount"].as_str().map(cents)
+        .unwrap_or_else(|| row["mismatch_amount"].as_i64().unwrap() * 100);
+    assert!(top_units.windows(2).all(|pair| mismatch(&pair[0]) >= mismatch(&pair[1])));
+    for category in categories {
         let kind = category["type"].as_str().unwrap();
         let grouped_query = format!("{filter}&match_types={kind}&limit=200");
         let invoice_page = get_json("reconciliation", &grouped_query).await;

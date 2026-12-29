@@ -2,17 +2,18 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { AlertTriangle, ArrowUpRight, CircleDollarSign, Download, MapPinOff, Receipt, Tags } from 'lucide-react';
+import { ArrowUpRight, Download } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import useSWR from 'swr';
 import { DataState } from '@/components/shared/data-state';
-import { EmptyState, KpiCard, PageHeader, Pagination, SectionCard, SortableHead, StatusBadge } from '@/components/shared/ui-kit';
+import { EmptyState, PageHeader, Pagination, SearchField, SectionCard, SortableHead, StatusBadge } from '@/components/shared/ui-kit';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { formatCurrency, formatDateTime, formatInteger, formatPercent } from '@/lib/format';
+import { formatCurrency, formatDateTime, formatInteger } from '@/lib/format';
 import { pathWithQuery, request } from '@/services/http-api';
-import { exportUrl, fleetPath, matchTypes, matchTypesHref, runHref, type Amount, type DateScope, type Invoice, type Page, type Quality, type Run, type Summary, type TollEvent, type Totals } from '@/services/tollmatch-api';
+import { exportUrl, fleetPath, matchTypes, runHref, type Amount, type DateScope, type Invoice, type Page, type Quality, type Run, type Summary, type TollEvent, type Totals } from '@/services/tollmatch-api';
+import { TollDateForm } from './scope-form';
+import { usePagedSearch } from './use-paged-search';
 
 type View = 'mismatches' | 'reconciliation' | 'units' | 'quality' | 'unbilled';
 type Sort = 'date' | 'type' | 'amount' | 'unit';
@@ -40,16 +41,16 @@ function Pager<T>({ result, onChange }: { result: Page<T>; onChange: (page: numb
 }
 
 export function TollMatchRuns() {
-  const [page, setPage] = useState(1);
-  const { data, error, mutate } = useSWR<Page<Run>>(`/tollmatch/fleets?page=${page}`, request, reconciliationRefresh);
+  const { search, setSearch, filters, setPage } = usePagedSearch();
+  const { data, error, mutate } = useSWR<Page<Run>>(pathWithQuery('/tollmatch/fleets', filters), request, reconciliationRefresh);
 
   return (
     <div className="mx-auto max-w-7xl">
       <PageHeader title="TollMatch run history" description="Open a saved run to review its invoices, units, and GPS evidence."
         actions={<Link href="/tollmatch" className={linkStyle}>TollMatch overview</Link>} />
-      <SectionCard title="Pipeline runs">
+      <SectionCard title="Pipeline runs" action={<SearchField label="Search runs" placeholder="Run ID or status" value={search} onChange={setSearch} maxLength={128} />}>
         <DataState data={data} error={error} onRetry={() => void mutate()}>
-          {(result) => result.items.length === 0 ? <EmptyState title="No reconciliation runs" description="Runs will appear after the TollMatch pipeline saves them to MongoDB." /> : <>
+          {(result) => result.items.length === 0 ? <EmptyState title={filters.search ? 'No runs match your search' : 'No reconciliation runs'} /> : <>
             <Table>
               <TableHeader><TableRow>{['Run', 'Started', 'Status', 'Invoices', 'Trips', ''].map((label) => <TableHead key={label}>{label}</TableHead>)}</TableRow></TableHeader>
               <TableBody>{result.items.map((run) => (
@@ -71,27 +72,12 @@ export function TollMatchRuns() {
   );
 }
 
-function SummaryCards({ data }: { data: Summary }) {
-  const totals = data.totals;
-  const count = totals?.invoice_count ?? 0;
-  const cards = [
-    { label: 'Total toll spend', value: money(totals?.billed ?? 0), hint: `${formatInteger(count)} invoice lines`, icon: CircleDollarSign, tone: 'blue' as const },
-    { label: 'Mismatches', value: formatInteger(totals?.mismatch_count ?? 0), icon: AlertTriangle, tone: 'peach' as const },
-    { label: 'Mismatch amount', value: money(totals?.mismatch_amount ?? 0), hint: `Unassigned billed separately ${money(totals?.unassigned_amount ?? 0)}`, icon: Receipt, tone: 'pink' as const },
-    { label: 'Top mismatch type', value: data.top_type ?? '—', icon: Tags, tone: 'lavender' as const },
-    { label: 'Matched', value: count ? formatPercent((totals?.matched ?? 0) * 100 / count) : '—', hint: `${formatInteger(totals?.matched ?? 0)} invoice lines`, icon: Receipt, tone: 'mint' as const },
-    { label: 'No GPS', value: formatInteger(totals?.no_gps ?? 0), icon: MapPinOff, tone: 'neutral' as const },
-  ];
-  return <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{cards.map((card) => <KpiCard key={card.label} {...card} wrapValue />)}</div>;
-}
-
 export function TollMatchRun({ id, initialScope, initialView }: { id: string; initialScope: DateScope; initialView?: string }) {
   const router = useRouter();
-  const [draft, setDraft] = useState(initialScope);
   const [scope, setScope] = useState(initialScope);
-  const [rangeError, setRangeError] = useState(false);
   const [view, setView] = useState<View>(views.find((item) => item.value === initialView)?.value ?? 'mismatches');
-  const summary = useSWR<Summary>(pathWithQuery(fleetPath(id, 'summary'), scope), request, reconciliationRefresh);
+  const { data } = useSWR<Summary>(fleetPath(id, 'summary'), request, reconciliationRefresh);
+  const run = data?.run;
 
   function change(next: DateScope, nextView: View) {
     setScope(next);
@@ -100,47 +86,30 @@ export function TollMatchRun({ id, initialScope, initialView }: { id: string; in
   }
 
   return (
-    <div className="mx-auto max-w-7xl space-y-5">
-      <div className="flex flex-wrap gap-4">
-        <Link href="/tollmatch/runs" className={linkStyle}>All TollMatch runs</Link>
-        <Link href={matchTypesHref(id, scope)} className={linkStyle}>Match types by unit</Link>
-      </div>
-      <PageHeader title="Reconciliation overview" description={id} actions={<a href={exportUrl(id, scope)} className="inline-flex items-center gap-2 rounded-md border px-3 py-2 text-sm font-medium hover:bg-muted"><Download className="size-4" /> Export CSV</a>} />
-      <form className="flex flex-wrap items-end gap-3 rounded-xl border bg-card p-4" onSubmit={(event) => {
-        event.preventDefault();
-        const invalid = Boolean(draft.from && draft.to && draft.from > draft.to);
-        setRangeError(invalid);
-        if (!invalid) change(draft, view);
-      }}>
-        <label className="grid gap-1 text-sm">From toll date (UTC)<Input type="date" value={draft.from ?? ''} onChange={(event) => setDraft({ ...draft, from: event.target.value })} /></label>
-        <label className="grid gap-1 text-sm">Through toll date (UTC)<Input type="date" value={draft.to ?? ''} onChange={(event) => setDraft({ ...draft, to: event.target.value })} /></label>
-        <Button type="submit">Apply dates</Button>
-        <Button type="button" variant="outline" onClick={() => { setDraft({}); setRangeError(false); change({}, view); }}>Clear dates</Button>
-        {rangeError && <p role="alert" className="w-full text-sm text-destructive">The From date must be on or before the Through date.</p>}
-      </form>
-      <DataState data={summary.data} error={summary.error} onRetry={() => void summary.mutate()}>
-        {(data) => <>
-          {data.run.status !== 'completed' && <p role="status" className="rounded-lg border bg-card p-3 text-sm">Run status: {data.run.stage ?? data.run.status ?? 'Unknown'}{data.run.error ? ` · ${data.run.error}` : ''}</p>}
-          <SummaryCards data={data} />
-          {data.statuses.length > 0 && <ul aria-label="Invoice status breakdown" className="flex flex-wrap gap-2">
-            {data.statuses.map(({ status, count }) => <li key={status}><StatusBadge tone={status === 'Matched' ? 'mint' : status === 'No GPS' ? 'neutral' : 'peach'}>{status} · {formatInteger(count)}</StatusBadge></li>)}
-          </ul>}
-          <details className="rounded-lg border bg-card px-4 py-3 text-sm">
-            <summary className="cursor-pointer font-medium">Run details</summary>
-            <dl className="mt-3 grid gap-2 sm:grid-cols-2">
-              <div><dt className="text-muted-foreground">Started</dt><dd>{formatDateTime(data.run.started_at ?? null)}</dd></div>
-              <div><dt className="text-muted-foreground">Completed</dt><dd>{formatDateTime(data.run.completed_at ?? null)}</dd></div>
-              <div><dt className="text-muted-foreground">Trips priced</dt><dd>{formatInteger(data.run.pricing_summary?.completed ?? null)}</dd></div>
-              <div><dt className="text-muted-foreground">Incomplete pricing</dt><dd>{formatInteger(data.run.pricing_summary?.incomplete ?? null)}</dd></div>
-              {Object.entries(data.run.inputs ?? {}).map(([key, value]) => <div key={key}><dt className="text-muted-foreground">{key.replaceAll('_', ' ')}</dt><dd className="break-all">{typeof value === 'object' ? JSON.stringify(value) : String(value)}</dd></div>)}
-            </dl>
-          </details>
+    <div className="mx-auto max-w-7xl space-y-3">
+      <PageHeader compact title={views.find((item) => item.value === view)?.label ?? 'Invoices'} actions={<>
+        {(view === 'mismatches' || view === 'reconciliation') && <>
+          <Button size="sm" variant="outline" onClick={() => change(scope, view === 'mismatches' ? 'reconciliation' : 'mismatches')}>
+            {view === 'mismatches' ? 'All invoices' : 'Mismatches'}
+          </Button>
+          <a href={exportUrl(id, scope)} className="inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium hover:bg-muted"><Download className="size-3.5" aria-hidden /> Export CSV</a>
         </>}
-      </DataState>
-      <nav aria-label="Reconciliation views" className="flex flex-wrap gap-2 border-b pb-3">
-        {views.map((item) => <Button key={item.value} variant={view === item.value ? 'default' : 'outline'} aria-pressed={view === item.value} onClick={() => change(scope, item.value)}>{item.label}</Button>)}
-      </nav>
+        <TollDateForm scope={scope} onChange={(next) => change(next, view)} />
+      </>} />
+      {run && run.status !== 'completed' &&
+        <p role="status" className="rounded-lg border bg-card px-3 py-1.5 text-sm">Run status: {run.stage ?? run.status ?? 'Unknown'}{run.error ? ` · ${run.error}` : ''}</p>}
       <RunSection key={JSON.stringify([view, scope.from, scope.to])} id={id} view={view} scope={scope} />
+      {run && <details className="rounded-lg border bg-card px-3 py-2 text-sm">
+        <summary className="cursor-pointer font-medium">Run details</summary>
+        <dl className="mt-3 grid gap-2 sm:grid-cols-2">
+          <div><dt className="text-muted-foreground">Run</dt><dd>{id}</dd></div>
+          <div><dt className="text-muted-foreground">Started</dt><dd>{formatDateTime(run.started_at ?? null)}</dd></div>
+          <div><dt className="text-muted-foreground">Completed</dt><dd>{formatDateTime(run.completed_at ?? null)}</dd></div>
+          <div><dt className="text-muted-foreground">Trips priced</dt><dd>{formatInteger(run.pricing_summary?.completed ?? null)}</dd></div>
+          <div><dt className="text-muted-foreground">Incomplete pricing</dt><dd>{formatInteger(run.pricing_summary?.incomplete ?? null)}</dd></div>
+          {Object.entries(run.inputs ?? {}).map(([key, value]) => <div key={key}><dt className="text-muted-foreground">{key.replaceAll('_', ' ')}</dt><dd className="break-all">{typeof value === 'object' ? JSON.stringify(value) : String(value)}</dd></div>)}
+        </dl>
+      </details>}
     </div>
   );
 }
@@ -153,23 +122,26 @@ function RunSection({ id, view, scope }: { id: string; view: View; scope: DateSc
 }
 
 function InvoiceView({ id, scope, mismatches }: { id: string; scope: DateScope; mismatches: boolean }) {
-  const [page, setPage] = useState(1);
+  const { search, setSearch, filters, setPage } = usePagedSearch();
   const [matchType, setMatchType] = useState('');
   const [sort, setSort] = useState<Sort>('date');
   const [direction, setDirection] = useState<'asc' | 'desc'>('desc');
   const options = mismatches ? matchTypes.filter(({ key }) => mismatchTypes.has(key)) : matchTypes;
-  const result = useSWR<Page<Invoice>>(pathWithQuery(fleetPath(id, mismatches ? 'mismatches' : 'reconciliation'), { ...scope, page, match_types: matchType, sort, direction }), request, reconciliationRefresh);
+  const result = useSWR<Page<Invoice>>(pathWithQuery(fleetPath(id, mismatches ? 'mismatches' : 'reconciliation'), { ...scope, ...filters, match_types: matchType, sort, direction }), request, reconciliationRefresh);
   return (
-    <SectionCard title={mismatches ? 'Invoice mismatches' : 'All invoice comparisons'} action={
-      <label className="flex items-center gap-2 text-sm">Match type
-        <select className="rounded-md border bg-background px-2 py-1.5" value={matchType} onChange={(event) => {
-          setMatchType(event.target.value);
-          setPage(1);
-        }}>
-          <option value="">All</option>
-          {options.map(({ key, label }) => <option key={key} value={key}>{label}</option>)}
-        </select>
-      </label>
+    <SectionCard className="gap-2 py-2" title={mismatches ? 'Invoice mismatches' : 'Invoice transactions'} action={
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <div className="w-56 max-w-full"><SearchField label="Search invoices" placeholder="Transaction, tag, unit, or plaza" value={search} onChange={setSearch} maxLength={128} /></div>
+        <label className="flex items-center gap-2 text-sm">Match type
+          <select className="rounded-md border bg-background px-2 py-1.5" value={matchType} onChange={(event) => {
+            setMatchType(event.target.value);
+            setPage(1);
+          }}>
+            <option value="">All</option>
+            {options.map(({ key, label }) => <option key={key} value={key}>{label}</option>)}
+          </select>
+        </label>
+      </div>
     }>
       <DataState data={result.data} error={result.error} onRetry={() => void result.mutate()}>
         {(data) => <>
@@ -197,7 +169,7 @@ export function InvoiceTable({ rows, id, scope, head }: {
   const header = head ?? ((_field: Sort, label: string) => <TableHead>{label}</TableHead>);
   return (
     <Table>
-      <TableHeader><TableRow>{header('date', 'Toll date')}<TableHead>Transaction</TableHead>{header('unit', 'Unit')}<TableHead>Trip</TableHead><TableHead>Agency / plaza</TableHead>{header('type', 'Status')}{header('amount', 'Billed')}<TableHead>Calculated</TableHead><TableHead>Delta</TableHead></TableRow></TableHeader>
+      <TableHeader><TableRow>{header('date', 'Toll date')}<TableHead>Transaction</TableHead><TableHead>Tag No.</TableHead>{header('unit', 'Unit')}<TableHead>Trip</TableHead><TableHead>Agency / plaza</TableHead>{header('type', 'Status')}{header('amount', 'Billed')}<TableHead>Calculated</TableHead><TableHead>Delta</TableHead></TableRow></TableHeader>
       <TableBody>{rows.map((row) => (
         <TableRow key={row.record_id}>
           <TableCell>{formatDateTime(row.toll_timestamp)}</TableCell>
@@ -205,7 +177,6 @@ export function InvoiceTable({ rows, id, scope, head }: {
             <details>
               <summary className="cursor-pointer font-medium">{row.transaction_id}</summary>
               <dl className="mt-2 max-w-60 space-y-1 whitespace-normal text-xs text-muted-foreground">
-                <div><dt className="inline font-medium">Tag · </dt><dd className="inline">{row.tag_no || '—'}</dd></div>
                 <div><dt className="inline font-medium">Posting date · </dt><dd className="inline">{formatDateTime(row.posting_date)}</dd></div>
                 <div><dt className="inline font-medium">Matched plaza · </dt><dd className="inline">{row.matched_plaza || '—'}</dd></div>
                 {row.match_type && <div><dt className="inline font-medium">Invoice billing method · </dt><dd className="inline">{row.invoice_payment_method === 'tag' ? 'Tag' : row.invoice_payment_method === 'plate' ? 'License plate' : 'Unknown'}</dd></div>}
@@ -217,6 +188,7 @@ export function InvoiceTable({ rows, id, scope, head }: {
               </dl>
             </details>
           </TableCell>
+          <TableCell className="tabular-nums">{row.tag_no || '—'}</TableCell>
           <TableCell>{row.unit_id ? <Link href={runHref(id, `/units/${encodeURIComponent(row.unit_id)}`, scope)} className={linkStyle}>{row.unit_id}</Link> : '—'}</TableCell>
           <TableCell><InvoiceTrip row={row} id={id} scope={scope} /></TableCell>
           <TableCell><p>{row.agency || '—'}</p><p className="text-xs text-muted-foreground">{[row.entry_plaza, row.exit_plaza].filter((item) => item && item !== '-').join(' → ')}</p></TableCell>
@@ -229,14 +201,17 @@ export function InvoiceTable({ rows, id, scope, head }: {
 }
 
 function InvoiceTrip({ row, id, scope }: { row: Invoice; id: string; scope: DateScope }) {
-  if (row.match_type === 'rate') {
-    return <span className="text-muted-foreground">GPS preview is unavailable because only the rate was matched.</span>;
-  }
   const trip = row.matched_trip_id || row.covering_trip_id;
   if (trip) {
-    return <Link href={runHref(id, `/trips/${encodeURIComponent(trip)}`, scope)} className={linkStyle}>
-      {row.matched_trip_id ? 'Linked trip' : 'Trip at toll time'}
-    </Link>;
+    const evidence = row.matched_trip_id ? 'Linked toll passage' : 'Trip at toll time';
+    const href = pathWithQuery(runHref(id, `/trips/${encodeURIComponent(trip)}`), {
+      ...scope, evidence: row.matched_trip_id ? 'linked' : 'covering',
+      toll_time: row.toll_timestamp, toll_event: row.matched_toll_event_id,
+    });
+    return <div>
+      <Link href={href} className={linkStyle} aria-label={`View GPS for ${evidence.toLowerCase()}`}>View GPS</Link>
+      <p className="text-xs text-muted-foreground">{evidence}</p>
+    </div>;
   }
   if (row.trip_context_ambiguous && row.unit_id) {
     return <Link href={runHref(id, `/units/${encodeURIComponent(row.unit_id)}`, scope)} className={linkStyle}>Overlapping trips</Link>;
@@ -245,11 +220,11 @@ function InvoiceTrip({ row, id, scope }: { row: Invoice; id: string; scope: Date
 }
 
 function Units({ id, scope }: { id: string; scope: DateScope }) {
-  const [page, setPage] = useState(1);
-  const result = useSWR<Page<Totals & { unit_id: string | null; trip_count: number }>>(pathWithQuery(fleetPath(id, 'units'), { ...scope, page }), request, reconciliationRefresh);
-  return <SectionCard title="Unit breakdown">
+  const { search, setSearch, filters, setPage } = usePagedSearch();
+  const result = useSWR<Page<Totals & { unit_id: string | null; trip_count: number }>>(pathWithQuery(fleetPath(id, 'units'), { ...scope, ...filters }), request, reconciliationRefresh);
+  return <SectionCard className="gap-2 py-2" title="Unit breakdown" action={<SearchField label="Search units" placeholder="Search unit ID" value={search} onChange={setSearch} maxLength={128} />}>
     <DataState data={result.data} error={result.error} onRetry={() => void result.mutate()}>
-      {(data) => data.items.length === 0 ? <EmptyState title="No units with trips or invoices in this range" /> : <>
+      {(data) => data.items.length === 0 ? <EmptyState title="No units for this selection" /> : <>
         <Table>
           <TableHeader><TableRow>{['Unit', 'Trips', 'Invoices', 'Billed', 'Matched', 'Mismatches', 'Mismatch amount', 'No GPS'].map((label) => <TableHead key={label}>{label}</TableHead>)}</TableRow></TableHeader>
           <TableBody>{data.items.map((row) => (
@@ -266,9 +241,10 @@ function Units({ id, scope }: { id: string; scope: DateScope }) {
 }
 
 function QualityView({ id, scope }: { id: string; scope: DateScope }) {
-  const [page, setPage] = useState(1);
-  const result = useSWR<Quality>(pathWithQuery(fleetPath(id, 'quality'), { ...scope, page }), request, reconciliationRefresh);
-  return <SectionCard title="Data quality log" description={scope.from || scope.to ? 'Shows issues with a source date in this range. Clear dates to see issues without a source date.' : undefined}>
+  const { search, setSearch, filters, setPage } = usePagedSearch();
+  const result = useSWR<Quality>(pathWithQuery(fleetPath(id, 'quality'), { ...scope, ...filters }), request, reconciliationRefresh);
+  return <SectionCard title="Data quality log" description={scope.from || scope.to ? 'Shows issues with a source date in this range. Clear dates to see issues without a source date.' : undefined}
+    action={<SearchField label="Search data quality issues" placeholder="Issue, unit, or reason" value={search} onChange={setSearch} maxLength={128} />}>
     <DataState data={result.data} error={result.error} onRetry={() => void result.mutate()}>
       {(data) => data.items.length === 0 ? <EmptyState title="No quality issues recorded for this selection" /> : <>
         <ul className="mb-4 flex flex-wrap gap-2">{data.counts.map((item) => <li key={item.issue_type}><StatusBadge tone="neutral">{item.issue_type.replaceAll('_', ' ')} · {item.count}</StatusBadge></li>)}</ul>
@@ -286,9 +262,9 @@ function QualityView({ id, scope }: { id: string; scope: DateScope }) {
 }
 
 function UnbilledView({ id, scope }: { id: string; scope: DateScope }) {
-  const [page, setPage] = useState(1);
-  const result = useSWR<Page<TollEvent>>(pathWithQuery(fleetPath(id, 'unbilled'), { ...scope, page }), request, reconciliationRefresh);
-  return <SectionCard title="Unbilled toll events">
+  const { search, setSearch, filters, setPage } = usePagedSearch();
+  const result = useSWR<Page<TollEvent>>(pathWithQuery(fleetPath(id, 'unbilled'), { ...scope, ...filters }), request, reconciliationRefresh);
+  return <SectionCard className="gap-2 py-2" title="Unbilled toll events" action={<SearchField label="Search unbilled tolls" placeholder="Unit, plaza, agency, or trip" value={search} onChange={setSearch} maxLength={128} />}>
     <DataState data={result.data} error={result.error} onRetry={() => void result.mutate()}>
       {(data) => <><TollEventTable rows={data.items} id={id} scope={scope} linkTrips />{data.total > 0 && <Pager result={data} onChange={setPage} />}</>}
     </DataState>

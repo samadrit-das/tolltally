@@ -25,6 +25,11 @@ const QUALITY: &str = "tollmatch_quality_logs";
 const GAPS: &str = "tollmatch_gps_gaps";
 const EVENTS: &str = "tollmatch_toll_events";
 const UNBILLED: &str = "tollmatch_unbilled_tolls";
+const INVOICE_SEARCH_FIELDS: &[&str] = &[
+    "transaction_id", "tag_no", "unit_id", "agency", "entry_plaza", "exit_plaza",
+    "entry_location_name", "exit_location_name", "matched_plaza", "matched_trip_id",
+    "status", "match_type",
+];
 const MISMATCHES: [&str; 13] = [
     "Duplicate",
     "Misread",
@@ -120,6 +125,27 @@ impl Filters {
         let limit = self.limit.unwrap_or(50).clamp(1, 200);
         (page, limit, u64::from(page - 1) * u64::from(limit))
     }
+
+    fn add_search(&self, filter: &mut Document, fields: &[&str]) -> Result<(), Error> {
+        let Some(search) = self.search.as_deref().map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(());
+        };
+        if search.chars().count() > 128 {
+            return Err(bad("Search must be 128 characters or fewer"));
+        }
+        let mut pattern = String::new();
+        for character in search.chars() {
+            if ".^$*+?()[]{}|\\".contains(character) {
+                pattern.push('\\');
+            }
+            pattern.push(character);
+        }
+        let alternatives: Vec<_> = fields.iter().map(|field| {
+            doc! {(*field):{"$regex":&pattern,"$options":"i"}}
+        }).collect();
+        filter.insert("$or", alternatives);
+        Ok(())
+    }
 }
 
 fn database(db: &Database) -> Database {
@@ -164,8 +190,10 @@ async fn runs(
     let db = database(&db);
     let (page, limit, skip) = filters.pagination();
     let collection = db.collection::<Document>(RUNS);
+    let mut filter = doc! {};
+    filters.add_search(&mut filter, &["run_id", "status", "stage"])?;
     let items: Vec<Document> = collection
-        .find(doc! {})
+        .find(filter.clone())
         .sort(doc! {"started_at": -1, "_id": -1})
         .skip(skip)
         .limit(i64::from(limit))
@@ -175,7 +203,7 @@ async fn runs(
         .await
         .map_err(internal)?;
     let total = collection
-        .count_documents(doc! {})
+        .count_documents(filter)
         .await
         .map_err(internal)?;
     Ok(Json(
@@ -384,7 +412,9 @@ async fn export(
         "plaza_map_id",
         "plaza_map_unverified",
     ];
-    let mut stages = vec![doc! {"$match":filters.invoice_filter(&id)?}];
+    let mut filter = filters.invoice_filter(&id)?;
+    filters.add_search(&mut filter, INVOICE_SEARCH_FIELDS)?;
+    let mut stages = vec![doc! {"$match":filter}];
     insights::append_match_type_filter(&mut stages, &filters)?;
     stages.extend([
         doc! {"$sort":{"source_index":1,"_id":1}},
@@ -432,8 +462,11 @@ async fn units(
     if let Some(unit) = &filters.unit {
         trip_filter.insert("vehicle_id", unit);
     }
+    filters.add_search(&mut trip_filter, &["vehicle_id"])?;
+    let mut invoice_filter = filters.invoice_filter(&id)?;
+    filters.add_search(&mut invoice_filter, &["unit_id"])?;
     let rows: Vec<Document> = db.collection::<Document>(INVOICES).aggregate([
-        doc! {"$match":filters.invoice_filter(&id)?},
+        doc! {"$match":invoice_filter},
         sums(Bson::String("$unit_id".into())),
         doc! {"$unionWith":{"coll":TRIPS,"pipeline":[
             {"$match":trip_filter},{"$group":{"_id":"$vehicle_id","trip_count":{"$sum":1}}}
@@ -483,6 +516,7 @@ async fn unit_trips(
     run(&db, &id).await?;
     let mut trip_filter = doc! {"run_id":&id,"vehicle_id":&unit};
     add_trip_overlap(&mut trip_filter, &filters.range()?);
+    filters.add_search(&mut trip_filter, &["trip_id", "pricing_status", "pricing_reason", "vehicle_class", "tollguru_type"])?;
     let mut invoice_filter = filters.invoice_filter(&id)?;
     invoice_filter.insert("unit_id", &unit);
     let collection = db.collection::<Document>(TRIPS);
@@ -514,7 +548,9 @@ async fn quality(
     let db = database(&db);
     run(&db, &id).await?;
     let range = filters.range()?;
-    let mut pipeline = vec![doc! {"$match":{"run_id":&id}}];
+    let mut filter = doc! {"run_id":&id};
+    filters.add_search(&mut filter, &["issue_type", "unit_id", "reason", "disposition", "record_id"])?;
+    let mut pipeline = vec![doc! {"$match":filter}];
     if !range.is_empty() {
         pipeline.extend([
             doc! {"$set":{"invoice_record_id":{"$ifNull":["$source_record_id",{"$arrayElemAt":[{"$split":["$record_id",":"]},2]},"$record_id"]}}},
@@ -570,6 +606,10 @@ async fn unbilled(
     if !range.is_empty() {
         filter.insert("timestamp", range);
     }
+    filters.add_search(&mut filter, &[
+        "unit_id", "agency", "plaza_name", "event_id", "trip_id", "payment_method",
+        "raw.tollAgencyAbbr", "raw.start.name", "raw.end.name", "raw.entry.name", "raw.exit.name",
+    ])?;
     paged(
         &db,
         UNBILLED,
@@ -587,7 +627,11 @@ fn date(doc: &Document, field: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 fn coordinate(doc: &Document, field: &str) -> Option<f64> {
     doc.get_str(field)
         .ok()
-        .and_then(|value| value.parse::<f64>().ok())
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .or_else(|| match doc.get(field) {
+            Some(Bson::Decimal128(value)) => value.to_string().parse().ok(),
+            _ => None,
+        })
         .or_else(|| number(doc.get(field)))
         .filter(|value| value.is_finite())
 }
@@ -658,74 +702,96 @@ async fn trip_trace(
     };
     let reference = trip.get_document("gps_points_ref").ok();
     let inputs = run.get_document("inputs").ok();
-    let external = reference.and_then(|value| value.get_str("database").ok());
-    let queried = inputs.is_some_and(|value| value.get_str("mode") == Ok("mongodb_query"));
-    let collection = if queried && external.is_none() {
-        inputs.and_then(|value| value.get_str("gps_collection").ok())
-    } else {
-        reference.and_then(|value| value.get_str("collection").ok())
-    }
-    .unwrap_or("tollmatch_gps_raw");
-    let source = external
-        .or_else(|| {
-            inputs
-                .filter(|_| queried)
-                .and_then(|value| value.get_str("gps_database").ok())
-        })
-        .unwrap_or(db.name());
-    let gps = db
-        .client()
-        .database(source)
-        .collection::<Document>(collection);
-    let scoped = external.is_none() && !queried && collection == "tollmatch_gps_raw";
-    let mut unit_values = vec![Bson::String(unit.to_owned())];
-    if let Ok(numeric) = unit.parse::<i64>() {
-        unit_values.push(Bson::Int64(numeric));
-    }
-    let unit_fields = ["unit", "unit_id", "vehicle_id", "vehicle"];
-    let mut filter =
-        doc! {"$or":unit_fields.map(|field|doc! {(field):{"$in":&unit_values}}).to_vec()};
-    if scoped {
-        filter.insert("run_id", id);
-    }
-    let embedded = trip.get_array("gps_points").ok();
-    let mut points = vec![];
-    let mut push_point = |row: &Document| {
-        let time = [
-            "gps_timestamp_utc",
-            "timestamp_utc",
-            "gps_timestamp",
-            "timestamp",
-            "time",
-            "recorded_at",
-        ]
-        .iter()
-        .find_map(|field| date(row, field));
-        let lat = ["latitude", "lat"]
-            .iter()
-            .find_map(|field| coordinate(row, field));
-        let lng = ["longitude", "lng", "lon"]
-            .iter()
-            .find_map(|field| coordinate(row, field));
-        if let (Some(time), Some(lat), Some(lng)) = (time, lat, lng) {
-            if time >= start
-                && time <= end
-                && (lat != 0.0 || lng != 0.0)
-                && lat.abs() <= 90.0
-                && lng.abs() <= 180.0
-            {
-                points.push((time, lat, lng));
+    let mut points: Vec<_> = trip
+        .get_array("gps_points")
+        .into_iter()
+        .flatten()
+        .filter_map(Bson::as_document)
+        .filter_map(|row| trace_point(row, start, end))
+        .collect();
+    if points.is_empty() {
+        let source_run = reference.and_then(|value| value.get_str("run_id").ok());
+        let source_database = reference
+            .and_then(|value| value.get_str("database").ok())
+            .or_else(|| {
+                inputs
+                    .filter(|_| source_run.is_none())
+                    .and_then(|value| value.get_str("gps_database").ok())
+            });
+        let collection = reference
+            .and_then(|value| value.get_str("collection").ok())
+            .or_else(|| inputs.and_then(|value| value.get_str("gps_collection").ok()))
+            .unwrap_or("tollmatch_gps_raw");
+        let gps = db
+            .client()
+            .database(source_database.unwrap_or(db.name()))
+            .collection::<Document>(collection);
+        let mut scope = doc! {};
+        if let Some(run) = source_run.or_else(|| {
+            (source_database.is_none() && collection == "tollmatch_gps_raw").then_some(id)
+        }) {
+            scope.insert("run_id", run);
+        }
+
+        // Legacy runs did not save the field names discovered by the GPS importer.
+        let mut keys = Vec::new();
+        let mut sample = gps.find(scope.clone()).limit(20).await.map_err(internal)?;
+        while let Some(row) = sample.try_next().await.map_err(internal)? {
+            for key in row.keys() {
+                if !keys.contains(key) {
+                    keys.push(key.clone());
+                }
             }
         }
-    };
-    if let Some(embedded) = embedded {
-        for row in embedded.iter().filter_map(Bson::as_document) {
-            push_point(row);
+        let Some(unit_field) = gps_field(
+            &keys,
+            &["unit", "unit_id", "vehicle_id", "vehicle", "transponder_id"],
+        ) else {
+            return Ok(vec![]);
+        };
+        let source_unit = reference
+            .and_then(|value| value.get_str("unit_id").ok())
+            .unwrap_or(unit);
+        let mut unit_values = vec![Bson::String(source_unit.to_owned())];
+        if let Ok(numeric) = source_unit.parse::<i64>() {
+            if numeric.to_string() == source_unit {
+                unit_values.push(Bson::Int64(numeric));
+            }
         }
-    } else {
-        let mut cursor = gps.find(filter).await.map_err(internal)?;
+        scope.insert(unit_field, doc! {"$in":unit_values});
+
+        let mut projection = doc! {"_id":0,"gps_timestamp_utc":1,"timestamp_utc":1};
+        if let Some(field) = gps_field(&keys, &["latitude", "lat"]) {
+            projection.insert("latitude", format!("${field}"));
+        }
+        if let Some(field) = gps_field(&keys, &["longitude", "lon", "lng"]) {
+            projection.insert("longitude", format!("${field}"));
+        }
+        if let Some(field) = gps_field(
+            &keys,
+            &["gps_timestamp", "timestamp", "time", "recorded_at"],
+        ) {
+            let raw_time = format!("${field}");
+            projection.insert("timestamp", &raw_time);
+            let fallback_zone = inputs.and_then(|value| value.get_str("gps_timezone").ok());
+            let zone = gps_field(&keys, &["time_zone", "timezone", "tz"]);
+            if zone.is_some() || fallback_zone.is_some() {
+                let timezone = match zone {
+                    Some(field) => doc! {"$ifNull":[format!("${field}"),fallback_zone]},
+                    None => doc! {"$literal":fallback_zone},
+                };
+                projection.insert("localized_timestamp", doc! {"$dateFromString": {
+                    "dateString":{"$cond":[{"$eq":[{"$type":&raw_time},"string"]},&raw_time,Bson::Null]},
+                    "timezone":timezone,"onError":Bson::Null,"onNull":Bson::Null
+                }});
+            }
+        }
+        let mut cursor = gps
+            .aggregate([doc! {"$match":scope}, doc! {"$project":projection}])
+            .await
+            .map_err(internal)?;
         while let Some(row) = cursor.try_next().await.map_err(internal)? {
-            push_point(&row);
+            points.extend(trace_point(&row, start, end));
         }
     }
     points.sort_by_key(|point| point.0);
@@ -734,4 +800,89 @@ async fn trip_trace(
         .into_iter()
         .map(|(time, lat, lng)| json!({"timestamp":time.to_rfc3339(),"lat":lat,"lng":lng}))
         .collect())
+}
+
+fn gps_field<'a>(keys: &'a [String], aliases: &[&str]) -> Option<&'a str> {
+    let normalized = |field: &str| field.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+    aliases
+        .iter()
+        .find_map(|alias| keys.iter().find(|key| normalized(key) == *alias))
+        .or_else(|| {
+            aliases.iter().find_map(|alias| {
+                keys.iter()
+                    .find(|key| normalized(key).replace('_', "") == alias.replace('_', ""))
+            })
+        })
+        .map(String::as_str)
+}
+
+fn trace_point(
+    row: &Document,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+) -> Option<(chrono::DateTime<chrono::Utc>, f64, f64)> {
+    let time = [
+        "gps_timestamp_utc",
+        "timestamp_utc",
+        "gps_timestamp",
+        "timestamp",
+        "time",
+        "recorded_at",
+        "localized_timestamp",
+    ]
+    .iter()
+    .find_map(|field| date(row, field))?;
+    let lat = ["latitude", "lat"]
+        .iter()
+        .find_map(|field| coordinate(row, field))?;
+    let lng = ["longitude", "lng", "lon"]
+        .iter()
+        .find_map(|field| coordinate(row, field))?;
+    (time >= start
+        && time <= end
+        && (lat != 0.0 || lng != 0.0)
+        && lat.abs() <= 90.0
+        && lng.abs() <= 180.0)
+        .then_some((time, lat, lng))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trip_trace_accepts_legacy_gps_fields_and_keeps_points_within_trip() {
+        let fields = ["Vehicle ID", "RecordedAt", "Latitude", "Lon"].map(String::from);
+        assert_eq!(
+            gps_field(&fields, &["unit", "vehicle_id"]),
+            Some("Vehicle ID")
+        );
+        assert_eq!(
+            gps_field(&fields, &["timestamp", "recorded_at"]),
+            Some("RecordedAt")
+        );
+        assert_eq!(gps_field(&fields, &["longitude", "lon"]), Some("Lon"));
+
+        let start = chrono::DateTime::parse_from_rfc3339("2025-10-14T15:00:00Z")
+            .unwrap()
+            .to_utc();
+        let end = start + chrono::Duration::minutes(5);
+        let within_trip =
+            doc! {"timestamp":"2025-10-14T10:02:00-05:00","latitude":" 40.5 ","longitude":-80.25};
+        assert_eq!(
+            trace_point(&within_trip, start, end),
+            Some((start + chrono::Duration::minutes(2), 40.5, -80.25))
+        );
+        let at_end = doc! {"localized_timestamp":mongodb::bson::DateTime::from_millis(end.timestamp_millis()),"lat":40.0,"lng":-80.0};
+        assert_eq!(trace_point(&at_end, start, end), Some((end, 40.0, -80.0)));
+        assert_eq!(trace_point(&within_trip, end, end), None);
+        assert_eq!(
+            trace_point(
+                &doc! {"timestamp":"2025-10-14T15:02:00Z","lat":0,"lng":0},
+                start,
+                end
+            ),
+            None
+        );
+    }
 }

@@ -21,9 +21,9 @@ const TONE_CLASSES: Record<Tone, string> = {
   neutral: 'bg-secondary text-secondary-foreground',
 };
 
-export function PageHeader({ title, description, actions }: { title: string; description?: string; actions?: ReactNode }) {
+export function PageHeader({ title, description, actions, compact = false }: { title: string; description?: string; actions?: ReactNode; compact?: boolean }) {
   return (
-    <header className="mb-6 flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
+    <header className={cn('flex flex-col md:flex-row md:justify-between', compact ? 'gap-2 md:items-center' : 'mb-6 gap-4 md:items-end')}>
       <div className="space-y-1">
         <h1 className="text-2xl font-semibold tracking-tight text-foreground">{title}</h1>
         {description ? <p className="max-w-2xl text-sm text-muted-foreground">{description}</p> : null}
@@ -194,11 +194,13 @@ export function SearchField({
   onChange,
   placeholder,
   label,
+  maxLength,
 }: {
   value: string;
   onChange: (value: string) => void;
   placeholder: string;
   label: string;
+  maxLength?: number;
 }) {
   return (
     <div className="relative w-full max-w-xs">
@@ -207,6 +209,7 @@ export function SearchField({
         type="search"
         aria-label={label}
         placeholder={placeholder}
+        maxLength={maxLength}
         value={value}
         onChange={(event) => onChange(event.target.value)}
         className="pl-9"
